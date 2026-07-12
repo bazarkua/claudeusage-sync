@@ -17,7 +17,7 @@ import {
   writeConfig,
   type Config,
 } from "../auth/config.js";
-import { runDeviceFlow } from "../auth/device-flow.js";
+import { type DeviceIdentity, runDeviceFlow } from "../auth/device-flow.js";
 import { readPackageInfo } from "../package.js";
 import {
   dedupe,
@@ -37,6 +37,24 @@ export type SyncOptions = {
   since?: string;
   token?: string;
 };
+
+// The account a token authenticates as, in the shape the config stores it
+// (username absent, not null, when the account has no handle). A re-auth mid
+// sync can switch accounts, so this identity is threaded alongside the token to
+// keep whatever config we write last describing the account it actually holds.
+type Identity = {
+  token: string;
+  userId?: string;
+  username?: string;
+};
+
+function toIdentity(device: DeviceIdentity): Identity {
+  return {
+    token: device.token,
+    userId: device.userId,
+    username: device.username ?? undefined,
+  };
+}
 
 function apiBase(): string {
   return (process.env.CLAUDEUSAGE_API ?? DEFAULT_API).replace(/\/$/, "");
@@ -130,11 +148,12 @@ function printDryRun(payload: ReturnType<typeof buildPayload>, records: number) 
 
 async function uploadWithReauth(
   base: string,
-  token: string,
+  identity: Identity,
   payload: ReturnType<typeof buildPayload>,
   allRecords: RawRecord[],
   version: string,
-): Promise<string> {
+): Promise<Identity> {
+  const token = identity.token;
   const upload = ora(`uploading ${payload.dailyBuckets.length} day-buckets...`).start();
 
   try {
@@ -144,12 +163,15 @@ async function uploadWithReauth(
         ? "already synced; duplicate upload ignored"
         : `synced ${result.newRecords} day-buckets (${result.messageCount} messages)`,
     );
-    return token;
+    return identity;
   } catch (error) {
     if (error instanceof NeedsReauth) {
       upload.warn("token rejected; re-authorizing and re-uploading full history");
       await deleteConfig();
-      const freshToken = await runDeviceFlow(base);
+      // Re-auth can land on a DIFFERENT account than the one we started with, so
+      // carry the fresh identity back to the caller — otherwise the config
+      // written after this returns would pair the new token with the old handle.
+      const freshIdentity = toIdentity(await runDeviceFlow(base));
       // A rejected token means the account was reset/recreated, so it holds no
       // prior data. Send the FULL history — not just the window after the old
       // watermark, which would drop everything before the last sync. If the
@@ -158,7 +180,7 @@ async function uploadWithReauth(
       const fullPayload = buildPayload(dedupe(allRecords), version);
 
       try {
-        const result = await postIngest(base, freshToken, fullPayload);
+        const result = await postIngest(base, freshIdentity.token, fullPayload);
         console.log(
           chalk.green(
             result.duplicate
@@ -168,7 +190,7 @@ async function uploadWithReauth(
         );
       } catch (reError) {
         if (reError instanceof IngestConflict && reError.code === "ingest_overlap") {
-          const result = await postIngest(base, freshToken, payload);
+          const result = await postIngest(base, freshIdentity.token, payload);
           console.log(
             chalk.green(
               result.duplicate
@@ -181,7 +203,7 @@ async function uploadWithReauth(
         }
       }
 
-      return freshToken;
+      return freshIdentity;
     }
 
     if (error instanceof RateLimited) {
@@ -221,6 +243,18 @@ export async function runSync(options: SyncOptions): Promise<void> {
     : token
       ? { apiBase: base, token }
       : null;
+
+  // Surface which account we're about to upload to, so someone who switched
+  // accounts on the website notices before syncing to the wrong one. Only when
+  // we're using the STORED token (not a --token override) and the config carries
+  // a username (older configs won't until the user re-authorizes).
+  if (existingConfig?.token && !options.token && existingConfig.username) {
+    console.log(
+      chalk.gray("signed in as ") +
+        chalk.hex("#d97757")(`@${existingConfig.username}`) +
+        chalk.gray(" — wrong account? run: npx claudeusage-sync unlink"),
+    );
+  }
 
   const spinner = ora("reading Claude Code session files...").start();
   const allRecords = await readRecords();
@@ -279,13 +313,21 @@ export async function runSync(options: SyncOptions): Promise<void> {
     return;
   }
 
+  // Fresh auth here means there was no stored token/config, so the identity to
+  // record comes from the device flow; otherwise it's whatever the config holds.
+  let identity: Identity;
   if (!token) {
-    token = await runDeviceFlow(base);
+    identity = toIdentity(await runDeviceFlow(base));
+    token = identity.token;
+  } else {
+    identity = { token, userId: config?.userId, username: config?.username };
   }
 
   const writableConfig: Config = config ?? { apiBase: base, token };
   writableConfig.apiBase = base;
   writableConfig.token = token;
+  writableConfig.userId = identity.userId;
+  writableConfig.username = identity.username;
 
   if (!writableConfig.consentAcceptedAt) {
     printUploadNotice(payload.dailyBuckets.length, payload.sessionCount);
@@ -294,9 +336,11 @@ export async function runSync(options: SyncOptions): Promise<void> {
 
   await writeConfig(writableConfig);
 
-  const finalToken = await uploadWithReauth(
+  // uploadWithReauth may re-auth into a different account; the returned identity
+  // is the one matching the token we ultimately store, so write both together.
+  const finalIdentity = await uploadWithReauth(
     base,
-    token,
+    identity,
     payload,
     allRecords,
     packageInfo.version,
@@ -307,7 +351,9 @@ export async function runSync(options: SyncOptions): Promise<void> {
     ...writableConfig,
     ...watermark,
     apiBase: base,
-    token: finalToken,
+    token: finalIdentity.token,
+    userId: finalIdentity.userId,
+    username: finalIdentity.username,
   });
 
   console.log(chalk.bold("\nprofile:"), chalk.hex("#d97757")(`${base}/dashboard`));
@@ -326,13 +372,18 @@ async function reconcileEmptyPayload(
   allRecords: RawRecord[],
 ): Promise<void> {
   const machineId = computeMachineId();
-  let activeToken = token;
+  // The account the stored token belongs to; may be replaced by a re-auth below.
+  let activeIdentity: Identity = {
+    token,
+    userId: config.userId,
+    username: config.username,
+  };
 
   const probe = ora("checking the server for your synced history...").start();
   let coverage: Coverage;
 
   try {
-    coverage = await getCoverage(base, activeToken, machineId);
+    coverage = await getCoverage(base, activeIdentity.token, machineId);
     probe.stop();
   } catch (error) {
     if (error instanceof NeedsReauth) {
@@ -342,17 +393,17 @@ async function reconcileEmptyPayload(
       // full re-upload, which would double-count an account that still has data.
       probe.warn("sync token no longer valid; re-authorizing");
       await deleteConfig();
-      activeToken = await runDeviceFlow(base);
-      coverage = await getCoverage(base, activeToken, machineId);
+      activeIdentity = toIdentity(await runDeviceFlow(base));
+      coverage = await getCoverage(base, activeIdentity.token, machineId);
     } else if (error instanceof RateLimited) {
       probe.info("server busy; skipping the history check this run");
-      await persistNoop(base, config, activeToken, allRecords);
+      await persistNoop(base, config, activeIdentity, allRecords);
       return;
     } else {
       // 404 (older server without this endpoint) / 5xx / network — never break a
       // routine no-op sync over a failed reconcile.
       probe.warn("could not verify server coverage; skipping the history check");
-      await persistNoop(base, config, activeToken, allRecords);
+      await persistNoop(base, config, activeIdentity, allRecords);
       return;
     }
   }
@@ -368,7 +419,7 @@ async function reconcileEmptyPayload(
   } else if (!frontier) {
     // Account already holds data but this machine has no ingest frontier (e.g.
     // the data came from another machine). Uploading could double-count, so no-op.
-    await persistNoop(base, config, activeToken, allRecords);
+    await persistNoop(base, config, activeIdentity, allRecords);
     return;
   } else {
     resyncRecords = allRecords.filter((record) => record.timestamp > frontier);
@@ -379,7 +430,7 @@ async function reconcileEmptyPayload(
 
   if (resyncPayload.dailyBuckets.length === 0) {
     // Server is already caught up with this machine — a genuine no-op.
-    await persistNoop(base, config, activeToken, allRecords);
+    await persistNoop(base, config, activeIdentity, allRecords);
     return;
   }
 
@@ -389,7 +440,13 @@ async function reconcileEmptyPayload(
     ),
   );
 
-  const writableConfig: Config = { ...config, apiBase: base, token: activeToken };
+  const writableConfig: Config = {
+    ...config,
+    apiBase: base,
+    token: activeIdentity.token,
+    userId: activeIdentity.userId,
+    username: activeIdentity.username,
+  };
 
   if (!writableConfig.consentAcceptedAt) {
     printUploadNotice(resyncPayload.dailyBuckets.length, resyncPayload.sessionCount);
@@ -398,9 +455,11 @@ async function reconcileEmptyPayload(
 
   await writeConfig(writableConfig);
 
-  const finalToken = await uploadWithReauth(
+  // A mid-upload re-auth can switch accounts, so store the identity it returns
+  // next to the token it returns — never the stale one from before the upload.
+  const finalIdentity = await uploadWithReauth(
     base,
-    activeToken,
+    activeIdentity,
     resyncPayload,
     allRecords,
     packageInfo.version,
@@ -411,7 +470,9 @@ async function reconcileEmptyPayload(
     ...writableConfig,
     ...watermark,
     apiBase: base,
-    token: finalToken,
+    token: finalIdentity.token,
+    userId: finalIdentity.userId,
+    username: finalIdentity.username,
   });
 
   console.log(chalk.bold("\nprofile:"), chalk.hex("#d97757")(`${base}/dashboard`));
@@ -423,10 +484,17 @@ async function reconcileEmptyPayload(
 async function persistNoop(
   base: string,
   config: Config,
-  token: string,
+  identity: Identity,
   allRecords: RawRecord[],
 ): Promise<void> {
   console.log(chalk.yellow("no new Claude Code usage records to sync."));
   const watermark = latestWatermark(dedupe(allRecords));
-  await writeConfig({ ...config, ...watermark, apiBase: base, token });
+  await writeConfig({
+    ...config,
+    ...watermark,
+    apiBase: base,
+    token: identity.token,
+    userId: identity.userId,
+    username: identity.username,
+  });
 }

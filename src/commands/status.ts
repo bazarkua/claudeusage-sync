@@ -17,6 +17,10 @@ export async function runStatus(): Promise<void> {
     return;
   }
 
+  console.log(
+    "username:       ",
+    config.username ? `@${config.username}` : "unknown",
+  );
   console.log("token:          ", maskToken(config.token));
   console.log("apiBase:        ", config.apiBase);
   console.log("last synced at: ", config.lastSyncAt ?? "never");

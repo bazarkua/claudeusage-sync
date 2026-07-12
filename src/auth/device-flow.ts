@@ -35,11 +35,21 @@ const pollResponseSchema = z.discriminatedUnion("status", [
 
 const packageInfo = readPackageInfo(import.meta.url);
 
+// The token plus the identity of the account it belongs to. Callers need the
+// identity (not just the token) so the config they write later always records
+// which account the stored token authenticates as — see the re-auth paths in
+// runSync, which can switch accounts mid-sync.
+export type DeviceIdentity = {
+  token: string;
+  userId: string;
+  username: string | null;
+};
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function runDeviceFlow(apiBase: string): Promise<string> {
+export async function runDeviceFlow(apiBase: string): Promise<DeviceIdentity> {
   const startResponse = await fetch(`${apiBase}/api/cli/auth/start`, {
     body: JSON.stringify({
       cliVersion: packageInfo.version,
@@ -120,8 +130,21 @@ export async function runDeviceFlow(apiBase: string): Promise<string> {
         parsed.data.username ?? parsed.data.userId,
       )}`,
     );
-    await writeConfig({ apiBase, token: parsed.data.token });
-    return parsed.data.token;
+    await writeConfig({
+      apiBase,
+      token: parsed.data.token,
+      userId: parsed.data.userId,
+      // Only set username when the account actually has one; leaving it out
+      // keeps the key absent for handle-less accounts rather than writing null.
+      ...(parsed.data.username !== null
+        ? { username: parsed.data.username }
+        : {}),
+    });
+    return {
+      token: parsed.data.token,
+      userId: parsed.data.userId,
+      username: parsed.data.username,
+    };
   }
 
   spinner.fail("approval timed out");
