@@ -41,6 +41,7 @@ export class IngestConflict extends Error {
   constructor(
     public readonly code: string,
     public readonly retryAfterSec?: number,
+    public readonly lastAcceptedWindowEnd?: string,
   ) {
     super(code);
     this.name = "IngestConflict";
@@ -75,9 +76,14 @@ export async function postIngest(
     const body = await response.json().catch(() => null);
     const code =
       body && typeof body.error === "string" ? body.error : "ingest_conflict";
+    const lastAcceptedWindowEnd =
+      body && typeof body.lastAcceptedWindowEnd === "string"
+        ? body.lastAcceptedWindowEnd
+        : undefined;
     throw new IngestConflict(
       code,
       Number.isFinite(retryAfterSec) ? retryAfterSec : undefined,
+      lastAcceptedWindowEnd,
     );
   }
 

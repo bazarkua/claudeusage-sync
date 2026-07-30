@@ -146,6 +146,123 @@ function printDryRun(payload: ReturnType<typeof buildPayload>, records: number) 
   console.log("  cacheRead:   ", totals.cacheRead);
 }
 
+// Pick the records that are safe to upload given what the server already has for
+// this machine. Returns null when uploading would risk double-counting (account
+// has data but this machine has no ingest frontier).
+function selectRecordsForCoverage(
+  allRecords: RawRecord[],
+  coverage: Coverage,
+): RawRecord[] | null {
+  const frontier = coverage.machineWindowEnd;
+
+  if (!coverage.hasData) {
+    return frontier
+      ? allRecords.filter((record) => record.timestamp > frontier)
+      : allRecords;
+  }
+
+  if (!frontier) {
+    return null;
+  }
+
+  return allRecords.filter((record) => record.timestamp > frontier);
+}
+
+async function resolveOverlapFrontier(
+  base: string,
+  identity: Identity,
+  reportedFrontier?: string,
+): Promise<string | null> {
+  if (reportedFrontier) {
+    return reportedFrontier;
+  }
+
+  try {
+    const coverage = await getCoverage(
+      base,
+      identity.token,
+      computeMachineId(),
+    );
+    return coverage.machineWindowEnd;
+  } catch {
+    return null;
+  }
+}
+
+// After unlink (or any lost local watermark), the CLI would otherwise re-upload
+// full history and trip the server overlap guard. Probe coverage and keep only
+// records past this machine's last accepted window — same frontier the guard uses.
+async function alignMissingWatermark(
+  base: string,
+  identity: Identity,
+  allRecords: RawRecord[],
+  options: { allowReauth: boolean },
+): Promise<
+  | { kind: "upload"; identity: Identity; records: RawRecord[] }
+  | { kind: "noop"; identity: Identity }
+> {
+  const machineId = computeMachineId();
+  let activeIdentity = identity;
+  const probe = ora("checking the server for your synced history...").start();
+  let coverage: Coverage;
+
+  try {
+    coverage = await getCoverage(base, activeIdentity.token, machineId);
+    probe.stop();
+  } catch (error) {
+    if (error instanceof NeedsReauth && options.allowReauth) {
+      probe.warn("sync token no longer valid; re-authorizing");
+      await deleteConfig();
+      activeIdentity = toIdentity(await runDeviceFlow(base));
+      coverage = await getCoverage(base, activeIdentity.token, machineId);
+      probe.stop();
+    } else if (error instanceof RateLimited) {
+      probe.info("server busy; uploading without a coverage check this run");
+      return { kind: "upload", identity: activeIdentity, records: allRecords };
+    } else {
+      // Older server / network: proceed with the unfiltered window; the reactive
+      // overlap recovery below still protects against double-counts.
+      probe.warn("could not verify server coverage; continuing");
+      return { kind: "upload", identity: activeIdentity, records: allRecords };
+    }
+  }
+
+  const selected = selectRecordsForCoverage(allRecords, coverage);
+
+  if (selected === null) {
+    return { kind: "noop", identity: activeIdentity };
+  }
+
+  return { kind: "upload", identity: activeIdentity, records: selected };
+}
+
+async function uploadPastFrontier(
+  base: string,
+  identity: Identity,
+  allRecords: RawRecord[],
+  version: string,
+  frontier: string | null,
+): Promise<{ identity: Identity; uploaded: boolean }> {
+  const records = frontier
+    ? allRecords.filter((record) => record.timestamp > frontier)
+    : allRecords;
+  const incremental = buildPayload(dedupe(records), version);
+
+  if (incremental.dailyBuckets.length === 0) {
+    return { identity, uploaded: false };
+  }
+
+  const result = await postIngest(base, identity.token, incremental);
+  console.log(
+    chalk.green(
+      result.duplicate
+        ? "already synced; duplicate upload ignored"
+        : `synced ${result.newRecords} day-buckets (${result.messageCount} messages)`,
+    ),
+  );
+  return { identity, uploaded: true };
+}
+
 async function uploadWithReauth(
   base: string,
   identity: Identity,
@@ -176,7 +293,7 @@ async function uploadWithReauth(
       // prior data. Send the FULL history — not just the window after the old
       // watermark, which would drop everything before the last sync. If the
       // account actually still has data (e.g. only the token was revoked), the
-      // server rejects the overlap and we fall back to the incremental payload.
+      // server rejects the overlap and we upload only past its frontier.
       const fullPayload = buildPayload(dedupe(allRecords), version);
 
       try {
@@ -190,14 +307,22 @@ async function uploadWithReauth(
         );
       } catch (reError) {
         if (reError instanceof IngestConflict && reError.code === "ingest_overlap") {
-          const result = await postIngest(base, freshIdentity.token, payload);
-          console.log(
-            chalk.green(
-              result.duplicate
-                ? "already synced after re-auth; duplicate upload ignored"
-                : `synced after re-auth (${result.newRecords} day-buckets, ${result.messageCount} messages)`,
-            ),
+          upload.info("server already has history for this machine; uploading only what is new");
+          const frontier = await resolveOverlapFrontier(
+            base,
+            freshIdentity,
+            reError.lastAcceptedWindowEnd,
           );
+          const recovered = await uploadPastFrontier(
+            base,
+            freshIdentity,
+            allRecords,
+            version,
+            frontier,
+          );
+          if (!recovered.uploaded) {
+            console.log(chalk.yellow("no new Claude Code usage records to sync."));
+          }
         } else {
           throw reError;
         }
@@ -213,12 +338,28 @@ async function uploadWithReauth(
 
     if (error instanceof IngestConflict) {
       if (error.code === "ingest_overlap") {
-        upload.fail(
-          "upload overlaps data already accepted for this machine; refusing to double-count",
+        // Common after `unlink` (local watermark gone) or a lost config: the CLI
+        // tried to re-send history this machine already contributed. Recover by
+        // uploading only past the server's per-machine frontier instead of failing.
+        upload.info(
+          "server already has history for this machine; uploading only what is new",
         );
-        throw new Error(
-          "overlapping sync rejected. Run `claudeusage-sync` normally, or contact support if you need a history reset/backfill.",
+        const frontier = await resolveOverlapFrontier(
+          base,
+          identity,
+          error.lastAcceptedWindowEnd,
         );
+        const recovered = await uploadPastFrontier(
+          base,
+          identity,
+          allRecords,
+          version,
+          frontier,
+        );
+        if (!recovered.uploaded) {
+          console.log(chalk.yellow("no new Claude Code usage records to sync."));
+        }
+        return identity;
       }
 
       if (error.code === "ingest_in_progress") {
@@ -267,7 +408,7 @@ export async function runSync(options: SyncOptions): Promise<void> {
     filtered = allRecords.filter(
       (record) => new Date(record.timestamp).getTime() >= cutoff,
     );
-  } else if (config && !options.full) {
+  } else if (config?.lastSyncAt && !options.full) {
     // --full ignores the local watermark and re-sends the entire history. This
     // is the recovery path after deleting + recreating an account: an ordinary
     // incremental sync would only upload the window after the old watermark
@@ -275,7 +416,7 @@ export async function runSync(options: SyncOptions): Promise<void> {
     filtered = allRecords.filter((record) => afterWatermark(record, config));
   }
 
-  const deduped = dedupe(filtered);
+  let deduped = dedupe(filtered);
 
   if (detectOutputTokenUndercount(deduped)) {
     console.log(
@@ -287,11 +428,54 @@ export async function runSync(options: SyncOptions): Promise<void> {
 
   console.log(chalk.gray(`  ${deduped.length} records after dedupe`));
 
-  const payload = buildPayload(deduped, packageInfo.version);
+  let payload = buildPayload(deduped, packageInfo.version);
 
   if (options.dryRun) {
     printDryRun(payload, deduped.length);
     return;
+  }
+
+  // Fresh auth here means there was no stored token/config, so the identity to
+  // record comes from the device flow; otherwise it's whatever the config holds.
+  // Auth runs before the empty-payload / missing-watermark branches so both can
+  // probe server coverage with a live token.
+  let identity: Identity;
+  if (!token) {
+    identity = toIdentity(await runDeviceFlow(base));
+    token = identity.token;
+  } else {
+    identity = { token, userId: config?.userId, username: config?.username };
+  }
+
+  // No local watermark (unlink, first link, or a prior run that authorized but
+  // never finished uploading). Align with the server's per-machine frontier so
+  // we never re-send history this machine already contributed.
+  if (!options.full && !options.since && !config?.lastSyncAt) {
+    const aligned = await alignMissingWatermark(base, identity, allRecords, {
+      allowReauth: !options.token,
+    });
+    identity = aligned.identity;
+    token = identity.token;
+
+    if (aligned.kind === "noop") {
+      const writableConfig: Config = {
+        ...(config ?? { apiBase: base, token }),
+        apiBase: base,
+        token,
+        userId: identity.userId,
+        username: identity.username,
+      };
+      await persistNoop(base, writableConfig, identity, allRecords);
+      return;
+    }
+
+    deduped = dedupe(aligned.records);
+    payload = buildPayload(deduped, packageInfo.version);
+    console.log(
+      chalk.gray(
+        `  ${deduped.length} records after aligning with server history`,
+      ),
+    );
   }
 
   if (payload.dailyBuckets.length === 0) {
@@ -302,25 +486,24 @@ export async function runSync(options: SyncOptions): Promise<void> {
     // flag. Skipped for headless --token runs (must never pop a browser) and the
     // explicit --since / --full paths, which already choose the window themselves.
     if (token && config && !options.full && !options.since && !options.token) {
-      await reconcileEmptyPayload(base, token, config, allRecords);
+      await reconcileEmptyPayload(base, token, {
+        ...config,
+        userId: identity.userId,
+        username: identity.username,
+      }, allRecords);
       return;
     }
 
     console.log(chalk.yellow("no new Claude Code usage records to sync."));
-    if (config) {
-      await writeConfig(config);
-    }
+    const writableConfig: Config = {
+      ...(config ?? { apiBase: base, token }),
+      apiBase: base,
+      token,
+      userId: identity.userId,
+      username: identity.username,
+    };
+    await persistNoop(base, writableConfig, identity, allRecords);
     return;
-  }
-
-  // Fresh auth here means there was no stored token/config, so the identity to
-  // record comes from the device flow; otherwise it's whatever the config holds.
-  let identity: Identity;
-  if (!token) {
-    identity = toIdentity(await runDeviceFlow(base));
-    token = identity.token;
-  } else {
-    identity = { token, userId: config?.userId, username: config?.username };
   }
 
   const writableConfig: Config = config ?? { apiBase: base, token };
@@ -408,24 +591,16 @@ async function reconcileEmptyPayload(
     }
   }
 
-  const frontier = coverage.machineWindowEnd;
-  let resyncRecords: RawRecord[];
+  const selected = selectRecordsForCoverage(allRecords, coverage);
 
-  if (!coverage.hasData) {
-    // Empty account (the fresh-after-delete case) → send the entire history.
-    resyncRecords = frontier
-      ? allRecords.filter((record) => record.timestamp > frontier)
-      : allRecords;
-  } else if (!frontier) {
+  if (selected === null) {
     // Account already holds data but this machine has no ingest frontier (e.g.
     // the data came from another machine). Uploading could double-count, so no-op.
     await persistNoop(base, config, activeIdentity, allRecords);
     return;
-  } else {
-    resyncRecords = allRecords.filter((record) => record.timestamp > frontier);
   }
 
-  const resyncDeduped = dedupe(resyncRecords);
+  const resyncDeduped = dedupe(selected);
   const resyncPayload = buildPayload(resyncDeduped, packageInfo.version);
 
   if (resyncPayload.dailyBuckets.length === 0) {
