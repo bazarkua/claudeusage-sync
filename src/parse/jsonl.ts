@@ -1,3 +1,4 @@
+import { publicModelId } from "./model-id.js";
 import { createReadStream } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -86,7 +87,7 @@ function extract(parsed: unknown): RawRecord | null {
     cacheReadTokens: nonNegativeInt(usage.cache_read_input_tokens),
     inputTokens: nonNegativeInt(usage.input_tokens),
     messageId,
-    model,
+    model: publicModelId(model),
     outputTokens: nonNegativeInt(usage.output_tokens),
     requestId,
     sessionId,

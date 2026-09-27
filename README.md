@@ -258,3 +258,7 @@ privately for sensitive reports) rather than sending a PR with details.
 
 *Not affiliated with Anthropic. "Claude" and "Claude Code" are used descriptively to
 refer to the tools whose local usage this CLI reads.*
+
+Model identifiers that contain local filesystem paths are replaced with `local-model` before upload. Unknown model prices are shown as unpriced on the website. Weighted tokens and API-equivalent cost are comparison metrics, not your subscription bill.
+
+[Token-count guide](https://www.claudeusage.com/guides/claude-code-token-counts) · [Cost guide](https://www.claudeusage.com/guides/claude-code-cost-vs-subscription)
