@@ -25,10 +25,10 @@ program
     "use this sync token instead of the browser device flow (headless/CI)",
   )
   .option("--dry-run", "parse and build the payload but do not upload")
-  .option("--since <date>", "only read records newer than this YYYY-MM-DD")
+  .option("--since <date>", "include records on or after this local date (YYYY-MM-DD)")
   .option(
     "--full",
-    "ignore the local watermark and re-upload your entire history (use after deleting + recreating your account)",
+    "check the full local history against this machine's last accepted upload",
   )
   .action((options: SyncOptions) => {
     runSync(options).catch(handleError);

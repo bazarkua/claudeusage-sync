@@ -68,7 +68,7 @@ export function buildPayload(
 
   const dailyBuckets = Array.from(byDay.entries())
     .map(([date, dayRecords]) => {
-      const perModel: Record<string, MutableModelBucket> = {};
+      const perModel: Record<string, MutableModelBucket> = Object.create(null);
       const daySessions = new Set<string>();
 
       for (const record of dayRecords) {
@@ -99,7 +99,7 @@ export function buildPayload(
         model.cacheReadTokens += record.cacheReadTokens;
         model.inputTokens += record.inputTokens;
         model.outputTokens += record.outputTokens;
-        model.messageCount += 1;
+        if (!record.continuation) model.messageCount += 1;
         model.records.push(record);
 
         if (record.sessionId) {
@@ -118,7 +118,7 @@ export function buildPayload(
       }
 
       const finalPerModel: IngestPayload["dailyBuckets"][number]["perModel"] =
-        {};
+        Object.create(null);
 
       for (const [modelId, model] of Object.entries(perModel)) {
         finalPerModel[modelId] = {

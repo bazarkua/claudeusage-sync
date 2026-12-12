@@ -1,10 +1,11 @@
 import { publicModelId } from "./model-id.js";
 import { createReadStream } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { lstat, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 export type RawRecord = {
+  continuation?: boolean;
   cacheCreateTokens: number;
   cacheReadTokens: number;
   inputTokens: number;
@@ -117,27 +118,46 @@ async function* streamFile(filePath: string): AsyncGenerator<RawRecord> {
   }
 }
 
+async function* subagentFiles(directory: string): AsyncGenerator<string> {
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      yield* subagentFiles(path);
+    } else if (entry.isFile() && entry.name.startsWith("agent-") && entry.name.endsWith(".jsonl")) {
+      yield path;
+    }
+  }
+}
+
+async function* transcriptFiles(rootDir: string): AsyncGenerator<string> {
+  if (!(await lstat(rootDir).catch(() => null))?.isDirectory()) return;
+  const projects = await readdir(rootDir, { withFileTypes: true }).catch(() => []);
+  for (const project of projects) {
+    if (!project.isDirectory()) continue;
+    const dir = join(rootDir, project.name);
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        yield join(dir, entry.name);
+      } else if (entry.isDirectory()) {
+        // Claude Code keeps agent transcripts under <session>/subagents.
+        // Other session artifacts can contain tool output and are skipped.
+        const agents = join(dir, entry.name, "subagents");
+        if ((await lstat(agents).catch(() => null))?.isDirectory()) {
+          yield* subagentFiles(agents);
+        }
+      }
+    }
+  }
+}
+
 export async function* streamAllRecords(
   rootDir: string,
+  onFile?: () => void,
 ): AsyncGenerator<RawRecord> {
-  const projects = await readdir(rootDir).catch(() => []);
-
-  for (const project of projects) {
-    const projectPath = join(rootDir, project);
-    const projectStat = await stat(projectPath).catch(() => null);
-
-    if (!projectStat?.isDirectory()) {
-      continue;
-    }
-
-    const files = await readdir(projectPath).catch(() => []);
-
-    for (const file of files) {
-      if (!file.endsWith(".jsonl")) {
-        continue;
-      }
-
-      yield* streamFile(resolve(projectPath, file));
-    }
+  for await (const path of transcriptFiles(rootDir)) {
+    onFile?.();
+    yield* streamFile(path);
   }
 }

@@ -1,6 +1,6 @@
 import chalk from "chalk";
-import { readdir, readFile, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 
 import { readConfig } from "../auth/config.js";
 import { dedupe } from "../parse/dedupe.js";
@@ -37,33 +37,15 @@ function numberField(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-async function countDirectJsonlFiles(rootDir: string): Promise<number> {
-  const projects = await readdir(rootDir).catch(() => []);
-  let count = 0;
-
-  for (const project of projects) {
-    const projectPath = join(rootDir, project);
-    const projectStat = await stat(projectPath).catch(() => null);
-
-    if (!projectStat?.isDirectory()) {
-      continue;
-    }
-
-    const files = await readdir(projectPath).catch(() => []);
-    count += files.filter((file) => file.endsWith(".jsonl")).length;
-  }
-
-  return count;
-}
-
-async function readRecords(rootDir: string): Promise<RawRecord[]> {
+async function readRecords(rootDir: string) {
   const records: RawRecord[] = [];
+  let fileCount = 0;
 
-  for await (const record of streamAllRecords(rootDir)) {
+  for await (const record of streamAllRecords(rootDir, () => { fileCount++; })) {
     records.push(record);
   }
 
-  return records;
+  return { fileCount, records };
 }
 
 async function readLegacyStatsCache(rootDir: string): Promise<LegacyStatsCache | null> {
@@ -86,8 +68,7 @@ async function readLegacyStatsCache(rootDir: string): Promise<LegacyStatsCache |
 
 export async function runDoctor(): Promise<void> {
   const rootDir = resolveClaudeDir();
-  const [fileCount, records, config, legacy] = await Promise.all([
-    countDirectJsonlFiles(rootDir),
+  const [{ fileCount, records }, config, legacy] = await Promise.all([
     readRecords(rootDir),
     readConfig(),
     readLegacyStatsCache(rootDir),

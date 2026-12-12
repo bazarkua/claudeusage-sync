@@ -10,9 +10,9 @@ Turn your local Claude Code usage into a public profile and leaderboard at [clau
 npx claudeusage-sync
 ```
 
-The first run opens your browser for a one-click device approval, reads your local
-Claude Code session files, asks for your consent, and uploads **aggregate numeric
-stats only**. Every later run reuses the cached token and uploads just what is new.
+Start with `npx claudeusage-sync --dry-run` to preview your local totals.
+On the first sync, approve your device in the browser. The CLI then uploads usage
+summaries, model identifiers and device metadata. Later runs reuse the saved token.
 
 ---
 
@@ -22,14 +22,14 @@ Claude Code records each session locally as JSONL files under `~/.claude/project
 Those files contain your full prompts and responses, but they also contain per-message
 token counts. `claudeusage-sync`:
 
-1. Streams every `~/.claude/projects/*/*.jsonl` file line by line.
+1. Reads project transcripts and nested `<session>/subagents/agent-*.jsonl` files line by line.
 2. Extracts **only** the usage numbers from each message (token counts, model id,
-   timestamp, and the ids needed to de-duplicate). Message text is never read.
+   timestamp, and the ids needed to de-duplicate). The parser discards conversation text locally.
 3. De-duplicates records by `messageId:requestId`, keeping the highest `output_tokens`
    (Claude Code writes cumulative streaming values, so the max is the final count).
 4. Groups records by your **local day** and computes WakaTime-style active hours
    (the sum of gaps shorter than 10 minutes between consecutive messages).
-5. Builds an aggregate payload and `POST`s it to `https://claudeusage.com/api/ingest`.
+5. Builds an aggregate payload and `POST`s it to `https://www.claudeusage.com/api/ingest`.
 
 The result powers your profile (`/u/<username>`), the global leaderboard, your activity
 grid, and an API-equivalent cost estimate. You can sign in with a display name or stay
@@ -45,7 +45,7 @@ confirm the claims below for yourself.
 
 ### What is uploaded
 
-Only aggregate, numeric usage data. The exact shape posted to `/api/ingest` is defined
+The upload includes usage totals, model identifiers and sync metadata. The exact shape posted to `/api/ingest` is defined
 in [`src/aggregate/payload.ts`](./src/aggregate/payload.ts):
 
 ```ts
@@ -84,23 +84,22 @@ and day-level activity. No content of any kind is in this object.
 Verifiable from [`src/parse/jsonl.ts`](./src/parse/jsonl.ts) (the only code that reads
 your Claude files) and [`src/aggregate/payload.ts`](./src/aggregate/payload.ts):
 
-- **Prompts, responses, or any message content** — the parser reads only token-count
-  fields from each line and discards the rest.
+- **Prompts, responses, or message content.** The parser extracts usage and metadata
+  from each line and discards the conversation text.
 - **Your code, file contents, or raw JSONL lines** — nothing from the files is forwarded.
-- **File paths, project directory names, or repo names** — project folders are only used
-  to locate files; their names never enter the payload.
+- **File paths, project directory names, or repo names.** Project folders locate
+  files. Check custom model identifiers in the dry run, since those are uploaded.
 - **Individual message, request, or session ids** — these are used locally for
   de-duplication and the incremental-sync watermark; the payload carries only *counts*.
-- **Your email address or which provider you signed in with** — the CLI never reads or
-  sends these. Your identity is established entirely in the browser during device approval.
+- **Email and sign-in provider.** Browser approval handles your account identity.
 - **Your raw hostname or OS username** — see `machineId` below.
 
 ### Two fields that deserve a plain explanation
 
 - **`machineId`** is `SHA-256(hostname + ":" + osUsername)` — a one-way hash computed on
   your machine (see [`src/auth/machine.ts`](./src/auth/machine.ts)). Your real hostname and
-  username never leave the device; the server only ever sees the hash, and uses it to
-  group and de-duplicate syncs across the machines you sync from. During the initial
+  username stay on the device. The server uses the hash to
+  check for repeat uploads on that machine. Keep a single copy of each session archive across computers. During the initial
   device-auth request the CLI also sends `SHA-256(hostname)` for the same purpose.
 - **Timestamps.** The payload contains coarse time bounds only: the `windowStart` /
   `windowEnd` of the sync, and the first/last message time per model per day. There is no
@@ -118,15 +117,17 @@ See the full policy at [claudeusage.com/privacy](https://claudeusage.com/privacy
 ## Quickstart
 
 ```sh
-# first run: opens your browser for a one-click device approval, then asks consent
+# first run opens your browser for device approval
 npx claudeusage-sync
 
 # later runs: reuses the cached token, uploads only records newer than the last sync
 npx claudeusage-sync
 ```
 
-On the first run the CLI prints exactly what will be uploaded and waits for a `y/N`
-confirmation before sending anything. After you approve once, the consent is remembered.
+Browser approval starts the sync. The terminal does not ask for a second confirmation.
+Run the same command on a second machine and approve it with the same account.
+The CLI checks each machine separately. Previously accepted time windows stay closed,
+so updates do not backfill older subagent records into those windows.
 
 Want to see what would be sent without uploading? Use `--dry-run`:
 
@@ -160,7 +161,8 @@ These apply to the default sync command:
 
 | Flag                  | Description |
 | --------------------- | ----------- |
-| `--dry-run`           | Parse and build the payload, print a summary, but do **not** upload. |
+| `--dry-run`           | Preview local days, active hours and model totals without checking the server or uploading. |
+| `--full` | Compare all available local records with the last upload from this machine. |
 | `--since <YYYY-MM-DD>` | Only read records on or after this date (overrides the saved watermark). |
 | `--token <token>`     | Use this sync token instead of the browser device flow (headless / CI). |
 | `--version`           | Print the installed CLI version. |
@@ -172,10 +174,9 @@ Mostly for CI and local testing:
 
 | Variable                 | Effect |
 | ------------------------ | ------ |
-| `CLAUDEUSAGE_API`        | Override the API base URL (default `https://claudeusage.com`). |
+| `CLAUDEUSAGE_API`        | Override the API base URL (default `https://www.claudeusage.com`). Use a separate config directory per server. |
 | `CLAUDE_CONFIG_DIR`      | Override the Claude config directory; the CLI reads `<dir>/projects`. Default `~/.claude`. |
 | `CLAUDEUSAGE_CONFIG_DIR` | Override where the CLI stores its own config (default `~`, i.e. `~/.claudeusage`). |
-| `CLAUDEUSAGE_ASSUME_YES` | Set to `1` to skip the interactive first-run consent prompt (use in CI). |
 
 ---
 
@@ -211,11 +212,12 @@ Browsers are not available in CI. Create a sync token from your dashboard settin
 pass it with `--token`:
 
 ```sh
-CLAUDEUSAGE_ASSUME_YES=1 npx claudeusage-sync --token="cu_live_xxxxxxxx..."
+npx claudeusage-sync --token="$SYNC_TOKEN"
 ```
 
-`CLAUDEUSAGE_ASSUME_YES=1` skips the interactive consent prompt so the run is fully
-non-interactive. The token authenticates uploads exactly like a browser-approved session.
+An explicit token applies only to this run. It leaves your local account and sync
+checkpoint untouched. If the server rejects it, the command exits with an error
+without opening a browser.
 
 ---
 

@@ -59,5 +59,6 @@ export function computeHoursActive(records: RawRecord[]): number {
     }
   }
 
-  return Math.round((totalMs / 3_600_000) * 100) / 100;
+  // A fall-back day can span 25 hours. The ingest schema caps a day at 24.
+  return Math.min(24, Math.round((totalMs / 3_600_000) * 100) / 100);
 }
