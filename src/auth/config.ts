@@ -8,6 +8,7 @@ const configSchema = z.object({
   consentAcceptedAt: z.string().optional(),
   lastSyncAt: z.string().optional(),
   lastSyncMessageId: z.string().optional(),
+  localMachineId: z.string().optional(),
   token: z.string().regex(/^cu_live_[a-f0-9]{48}$/),
   // Identity of the account this token belongs to. Optional so configs written
   // by older CLI versions (which never stored it) still parse; it is populated

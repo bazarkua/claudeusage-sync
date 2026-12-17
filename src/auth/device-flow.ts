@@ -4,11 +4,10 @@ import ora from "ora";
 import { z } from "zod";
 
 import { readPackageInfo } from "../package.js";
-import { writeConfig } from "./config.js";
 import {
   computeHostnameHash,
-  computeMachineId,
   detectOs,
+  getMachineId,
 } from "./machine.js";
 
 const startResponseSchema = z.object({
@@ -54,7 +53,7 @@ export async function runDeviceFlow(apiBase: string): Promise<DeviceIdentity> {
     body: JSON.stringify({
       cliVersion: packageInfo.version,
       hostnameHash: computeHostnameHash(),
-      machineId: computeMachineId(),
+      machineId: getMachineId(false),
       os: detectOs(),
     }),
     headers: { "content-type": "application/json" },
@@ -130,16 +129,6 @@ export async function runDeviceFlow(apiBase: string): Promise<DeviceIdentity> {
         parsed.data.username ?? parsed.data.userId,
       )}`,
     );
-    await writeConfig({
-      apiBase,
-      token: parsed.data.token,
-      userId: parsed.data.userId,
-      // Only set username when the account actually has one; leaving it out
-      // keeps the key absent for handle-less accounts rather than writing null.
-      ...(parsed.data.username !== null
-        ? { username: parsed.data.username }
-        : {}),
-    });
     return {
       token: parsed.data.token,
       userId: parsed.data.userId,

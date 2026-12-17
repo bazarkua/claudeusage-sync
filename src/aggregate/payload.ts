@@ -1,4 +1,5 @@
-import { computeMachineId, detectOs } from "../auth/machine.js";
+import { createHash } from "node:crypto";
+import { detectOs } from "../auth/machine.js";
 import { recordWatermarkKey } from "../parse/dedupe.js";
 import { computeHoursActive, groupByLocalDay } from "../parse/hours.js";
 import type { RawRecord } from "../parse/jsonl.js";
@@ -29,6 +30,8 @@ export type IngestPayload = {
   schema: 1;
   sessionCount: number;
   windowEnd: string;
+  windowEndKey?: string;
+  previousBatchId?: string | null;
   windowStart: string;
 };
 
@@ -38,13 +41,13 @@ type MutableModelBucket =
     sessions: Set<string>;
   };
 
-function emptyPayload(cliVersion: string): IngestPayload {
+function emptyPayload(cliVersion: string, machineId: string): IngestPayload {
   const now = new Date().toISOString();
 
   return {
     cliVersion,
     dailyBuckets: [],
-    machineId: computeMachineId(),
+    machineId,
     os: detectOs(),
     schema: 1,
     sessionCount: 0,
@@ -56,9 +59,10 @@ function emptyPayload(cliVersion: string): IngestPayload {
 export function buildPayload(
   records: RawRecord[],
   cliVersion: string,
+  machineId: string,
 ): IngestPayload {
   if (records.length === 0) {
-    return emptyPayload(cliVersion);
+    return emptyPayload(cliVersion, machineId);
   }
 
   const byDay = groupByLocalDay(records);
@@ -146,13 +150,18 @@ export function buildPayload(
   return {
     cliVersion,
     dailyBuckets,
-    machineId: computeMachineId(),
+    machineId,
     os: detectOs(),
     schema: 1,
     sessionCount: sessions.size,
     windowEnd: new Date(maxTimestamp).toISOString(),
+    windowEndKey: hashWatermark(latestWatermark(records).lastSyncMessageId!),
     windowStart: new Date(minTimestamp).toISOString(),
   };
+}
+
+export function hashWatermark(key: string): string {
+  return createHash("sha256").update(key).digest("hex");
 }
 
 export function latestWatermark(

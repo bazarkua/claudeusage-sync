@@ -19,6 +19,8 @@ const coverageResponseSchema = z.object({
   accountWindowEnd: z.string().nullable(),
   hasData: z.boolean(),
   machineWindowEnd: z.string().nullable(),
+  machineBatchId: z.string().nullish(),
+  machineWindowKey: z.string().nullish(),
 });
 
 export type Coverage = z.infer<typeof coverageResponseSchema>;

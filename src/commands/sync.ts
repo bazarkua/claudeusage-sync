@@ -1,17 +1,18 @@
 import chalk from "chalk";
 import ora from "ora";
 
-import { buildPayload, latestWatermark } from "../aggregate/payload.js";
+import { buildPayload, hashWatermark, latestWatermark } from "../aggregate/payload.js";
 import {
   getCoverage,
+  type Coverage,
   IngestConflict,
   NeedsReauth,
   postIngest,
   RateLimited,
 } from "../api/ingest-client.js";
-import { computeMachineId } from "../auth/machine.js";
+import { getMachineId, hasMachineOwner, legacyMachineId, pinMachineId, systemMachineId } from "../auth/machine.js";
 import { readConfig, writeConfig, type Config } from "../auth/config.js";
-import { runDeviceFlow } from "../auth/device-flow.js";
+import { runDeviceFlow, type DeviceIdentity } from "../auth/device-flow.js";
 import { readPackageInfo } from "../package.js";
 import {
   dedupe,
@@ -48,7 +49,8 @@ type Cursor = Pick<Config, "lastSyncAt" | "lastSyncMessageId">;
 // again would count the same input and message twice.
 export function pendingRecords(records: RawRecord[], cursor?: Cursor): RawRecord[] {
   if (!cursor?.lastSyncAt) return dedupe(records);
-  const { lastSyncAt, lastSyncMessageId } = cursor;
+  const { lastSyncMessageId } = cursor;
+  const lastSyncAt = new Date(cursor.lastSyncAt).toISOString();
   const counted = new Map<string, RawRecord>();
   const daySessions = new Set<string>();
   const sessionKey = (record: RawRecord) => toLocalDateKey(new Date(record.timestamp)) + ":" + record.sessionId;
@@ -86,8 +88,26 @@ export function pendingRecords(records: RawRecord[], cursor?: Cursor): RawRecord
   return selected;
 }
 
+// What is left to upload once the server has said what it holds for this
+// machine id. Ids followed the hostname before they were stored, so an older
+// or missing server window can be this same computer under an earlier id. On
+// an account with data the local checkpoint therefore never moves back: that
+// history is already counted, and the server adds whatever it receives.
+export function recordsAfterProbe(
+  records: RawRecord[],
+  checkpoint: Cursor | undefined,
+  coverage: Pick<Coverage, "hasData" | "machineWindowEnd">,
+): RawRecord[] {
+  const serverEnd = coverage.machineWindowEnd ? new Date(coverage.machineWindowEnd).toISOString() : undefined;
+  if (checkpoint?.lastSyncAt && coverage.hasData &&
+      !(serverEnd && Date.parse(serverEnd) > Date.parse(checkpoint.lastSyncAt))) {
+    return pendingRecords(records, checkpoint);
+  }
+  return pendingRecords(records, { lastSyncAt: serverEnd });
+}
+
 function printDryRun(records: RawRecord[]) {
-  const payload = buildPayload(records, version);
+  const payload = buildPayload(records, version, "preview");
   const totals = { input: 0, output: 0, cacheCreate: 0, cacheRead: 0, messages: 0 };
 
   console.log(chalk.bold("\ndry run - local payload preview:"));
@@ -115,14 +135,100 @@ function printDryRun(records: RawRecord[]) {
   console.log("No upload. The server may already have some of these records.");
 }
 
-async function authorize(apiBase: string): Promise<Config> {
-  const device = await runDeviceFlow(apiBase);
+// The ids this computer may have uploaded under besides the given one: the
+// platform-derived one and the one from its current hostname.
+function otherMachineIds(id: string): string[] {
+  return [...new Set([systemMachineId(), legacyMachineId()])].filter(other => other !== id);
+}
+
+type CheckpointStatus = "reached" | "later" | "empty" | "unconfirmed";
+
+// What an account says about a checkpoint written before the CLI recorded the
+// account id: one of this computer's ids holds it or a later window, or the
+// account has no data.
+export async function checkpointStatus(apiBase: string, token: string, checkpoint: Cursor): Promise<CheckpointStatus> {
+  const id = getMachineId(false, true);
+  let later = false;
+  for (const machineId of [id, ...otherMachineIds(id)]) {
+    const coverage = await getCoverage(apiBase, token, machineId);
+    if (!coverage.hasData) return "empty";
+    if (holdsCheckpoint(coverage, checkpoint)) return "reached";
+    later ||= Boolean(coverage.machineWindowEnd &&
+      Date.parse(coverage.machineWindowEnd) > Date.parse(checkpoint.lastSyncAt!));
+  }
+  return later ? "later" : "unconfirmed";
+}
+
+// The config after a new sign-in. A checkpoint carries over to the same
+// account, or from an older folder when the new account holds it.
+export function replacementConfig(apiBase: string, device: DeviceIdentity, previous: Config | undefined,
+  status: CheckpointStatus | undefined): Config {
+  const keep = previous && (previous.userId ? previous.userId === device.userId : status === "reached");
   return {
+    ...(keep ? previous : {}),
     apiBase,
     token: device.token,
     userId: device.userId,
     username: device.username ?? undefined,
   };
+}
+
+async function authorize(apiBase: string, previous?: Config): Promise<Config> {
+  const device = await runDeviceFlow(apiBase);
+  // Older clients did not record the account id. A later window lets the
+  // server's coverage take over; no confirmation at all could upload twice.
+  const status = previous?.lastSyncAt && !previous.userId
+    ? await checkpointStatus(apiBase, device.token, previous) : undefined;
+  if (status === "unconfirmed") {
+    throw new Error("Cannot confirm the older account's checkpoint. Check the account and original sync folder.");
+  }
+  const config = replacementConfig(apiBase, device, previous, status);
+  await writeConfig(config);
+  return config;
+}
+
+// The server's last receipt as a cursor. A saved key whose hash the server
+// holds names the receipt when its transcript is gone. With localAhead, the
+// saved checkpoint wins at the same instant when it is further on: a later key
+// was sent, maybe under another id, and no key means the instant was closed.
+type ServerCursor = Cursor & { unknownKey?: boolean };
+
+function confirmedCursor(records: RawRecord[], coverage: Coverage, local?: Cursor, localAhead = true): ServerCursor {
+  if (!coverage.machineWindowEnd) return {};
+  const lastSyncAt = new Date(coverage.machineWindowEnd).toISOString();
+  const sameInstant = Boolean(local?.lastSyncAt && Date.parse(local.lastSyncAt) === Date.parse(lastSyncAt));
+  if (localAhead && sameInstant && !local?.lastSyncMessageId) return { lastSyncAt };
+  const localKey = sameInstant ? local?.lastSyncMessageId : undefined;
+  const last = coverage.machineWindowKey && records.find(row =>
+    row.timestamp === lastSyncAt && hashWatermark(recordWatermarkKey(row)) === coverage.machineWindowKey);
+  // The saved key also proves the receipt when its transcript is gone.
+  const key = last ? recordWatermarkKey(last)
+    : localKey && hashWatermark(localKey) === coverage.machineWindowKey ? localKey : undefined;
+  if (localAhead && key && localKey && localKey > key) return { lastSyncAt, lastSyncMessageId: localKey };
+  return { lastSyncAt, lastSyncMessageId: key, ...(coverage.machineWindowKey && !key ? { unknownKey: true } : {}) };
+}
+
+// Whether this window ends at the checkpoint: a later window proves only that
+// this computer uploaded something, not that the checkpoint is its own.
+// Receipts from 0.4.3 and older carry no key, so they match on the instant.
+function holdsCheckpoint(coverage: Coverage, checkpoint: Cursor): boolean {
+  const key = checkpoint.lastSyncMessageId;
+  return Boolean(coverage.machineWindowEnd && checkpoint.lastSyncAt &&
+    Date.parse(coverage.machineWindowEnd) === Date.parse(checkpoint.lastSyncAt) &&
+    (!coverage.machineWindowKey || (key && coverage.machineWindowKey === hashWatermark(key))));
+}
+
+// Whether cursor a is past b. A confirmed instant without a key covers all of
+// it; a key the server holds but this computer cannot name ranks lowest.
+function isAfter(a: ServerCursor, b: ServerCursor): boolean {
+  if (!a.lastSyncAt) return false;
+  if (!b.lastSyncAt) return true;
+  const order = Date.parse(a.lastSyncAt) - Date.parse(b.lastSyncAt);
+  if (order) return order > 0;
+  if (a.unknownKey) return false;
+  if (b.unknownKey) return true;
+  if (!b.lastSyncMessageId) return false;
+  return !a.lastSyncMessageId || a.lastSyncMessageId > b.lastSyncMessageId;
 }
 
 async function syncAccount(
@@ -131,27 +237,85 @@ async function syncAccount(
   options: SyncOptions,
 ): Promise<void> {
   const { apiBase, token } = config;
-  const incremental = !options.full && !options.since && Boolean(config.lastSyncAt);
-  let selected = incremental ? pendingRecords(records, config) : [];
+  const checkpoint = config.lastSyncAt && new Date(config.lastSyncAt).toISOString();
+  const migrating = !hasMachineOwner();
+  // A prior request may have committed after a lost response, or used
+  // --token without changing the local checkpoint. Always check the server.
+  let machineId = getMachineId(false, Boolean(checkpoint));
+  let coverage = await getCoverage(apiBase, token, machineId);
+  const windows = [coverage];
+  let closedAt: string | undefined;
+  if (coverage.hasData) {
+    // This computer may also have uploaded under its other ids: a headless
+    // upload, an older installation or an earlier hostname. Continue from the
+    // latest window, ranked by the server's receipts alone.
+    let best = { id: machineId, coverage, cursor: confirmedCursor(records, coverage, config, false) };
+    const cursors = [best.cursor];
+    for (const id of otherMachineIds(machineId)) {
+      const other = await getCoverage(apiBase, token, id);
+      windows.push(other);
+      const cursor = confirmedCursor(records, other, config, false);
+      cursors.push(cursor);
+      if (isAfter(cursor, best.cursor)) best = { id, coverage: other, cursor };
+    }
+    closedAt = cursors.find(cursor => cursor.unknownKey && cursor.lastSyncAt === best.cursor.lastSyncAt)?.lastSyncAt;
+    // Another computer can share a hostname id, so take another id's window
+    // only if its last record is on this computer.
+    if (best.id !== machineId) {
+      const matches = best.coverage.machineWindowKey
+        ? best.cursor.lastSyncMessageId
+        : records.some(row => row.timestamp === best.cursor.lastSyncAt);
+      if (!matches) throw new Error("Cannot match the saved sync checkpoint to this computer. Check the original sync folder.");
+      machineId = best.id;
+      coverage = best.coverage;
+    }
+  }
+  // A folder from an older CLI has no identity files. Its checkpoint must be
+  // this computer's: a local record or one of its server windows holds it.
+  if (checkpoint && migrating &&
+      !records.some(row => row.timestamp === checkpoint &&
+        (!config.lastSyncMessageId || recordWatermarkKey(row) === config.lastSyncMessageId)) &&
+      !windows.some(window => holdsCheckpoint(window, config))) {
+    throw new Error("Unable to match the saved sync checkpoint to this computer. Check the sync folder before uploading.");
+  }
+  const confirmed = confirmedCursor(records, coverage, config);
+  // A receipt this computer cannot name may hold any message at its instant,
+  // so that whole instant counts as sent.
+  const cursor: Cursor = confirmed.lastSyncAt && confirmed.lastSyncAt === closedAt
+    ? { lastSyncAt: closedAt } : confirmed;
+  if (coverage.hasData && !cursor.lastSyncAt && records.length &&
+      (options.token || ((options.full || options.since || checkpoint) && pendingRecords(records, config).length))) {
+    throw new Error("This machine has no upload history. These records may be already counted. Restore the original sync folder before replaying history.");
+  }
 
-  // A regular incremental upload is one POST. Probe once on first link,
-  // recovery or an empty local window. Other machines' dates don't tell us
-  // which files THIS machine has already uploaded.
-  if (!incremental || selected.length === 0) {
-    const { machineWindowEnd } = await getCoverage(apiBase, token, computeMachineId());
-    if (!incremental || config.lastSyncAt !== machineWindowEnd) {
-      selected = pendingRecords(records, { lastSyncAt: machineWindowEnd ?? undefined });
+  if (!options.token) {
+    const pinned = pinMachineId(machineId);
+    if (pinned && config.localMachineId !== pinned) {
+      config.localMachineId = pinned;
+      await writeConfig(config);
     }
-    if (selected.length === 0) {
-      // Only remember coverage the server actually acknowledged. An empty
-      // --since range must never advance the normal sync checkpoint.
-      if (machineWindowEnd && !options.token && !options.since &&
-          (!config.lastSyncAt || config.lastSyncAt < machineWindowEnd)) {
-        await writeConfig({ ...config, lastSyncAt: machineWindowEnd, lastSyncMessageId: undefined });
-      }
-      console.log(chalk.yellow("no new Claude Code usage records to sync."));
-      return;
+  }
+  // A confirmed instant with no recoverable key is closed. Replaying just
+  // part of that instant would duplicate messages after a lost response.
+  if (!coverage.hasData || (cursor.lastSyncAt && (!checkpoint || cursor.lastSyncAt >= checkpoint))) {
+    if (config.lastSyncAt !== cursor.lastSyncAt || config.lastSyncMessageId !== cursor.lastSyncMessageId) {
+      config.lastSyncAt = cursor.lastSyncAt;
+      config.lastSyncMessageId = cursor.lastSyncMessageId;
+      if (!options.token) await writeConfig(config);
     }
+  }
+  let selected = recordsAfterProbe(records, config, coverage);
+  if (options.since) {
+    const cutoff = parseSince(options.since);
+    const inRange = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
+    if (inRange.length && inRange.length !== selected.length) {
+      throw new Error("There are unsent records before --since. Run a normal sync first.");
+    }
+    selected = inRange;
+  }
+  if (selected.length === 0) {
+    console.log(chalk.yellow("no new Claude Code usage records to sync."));
+    return;
   }
 
   if (detectOutputTokenUndercount(selected)) {
@@ -162,23 +326,38 @@ async function syncAccount(
     console.log(chalk.gray("https://www.claudeusage.com/privacy"));
   }
 
+  const post = () => postIngest(apiBase, token, {
+    ...buildPayload(selected, version, machineId),
+    previousBatchId: coverage.machineBatchId,
+  });
   let result;
   try {
-    result = await postIngest(apiBase, token, buildPayload(selected, version));
+    result = await post();
   } catch (error) {
     if (!(error instanceof IngestConflict) || error.code !== "ingest_overlap") throw error;
-    const end = error.lastAcceptedWindowEnd ??
-      (await getCoverage(apiBase, token, computeMachineId())).machineWindowEnd;
-    if (!end) throw error;
-    selected = pendingRecords(records, { lastSyncAt: end });
-    if (selected.length === 0) {
-      if (!options.token && !options.since) {
-        await writeConfig({ ...config, lastSyncAt: end, lastSyncMessageId: undefined });
-      }
+    coverage = await getCoverage(apiBase, token, machineId);
+    const confirmed = confirmedCursor(records, coverage, config);
+    const accepted = error.lastAcceptedWindowEnd;
+    if (accepted && (!confirmed.lastSyncAt || Date.parse(accepted) > Date.parse(confirmed.lastSyncAt))) {
+      confirmed.lastSyncAt = new Date(accepted).toISOString();
+      confirmed.lastSyncMessageId = undefined;
+    }
+    if (!confirmed.lastSyncAt) throw error;
+    if (!config.lastSyncAt || Date.parse(confirmed.lastSyncAt) >= Date.parse(config.lastSyncAt)) {
+      config.lastSyncAt = confirmed.lastSyncAt;
+      config.lastSyncMessageId = confirmed.lastSyncMessageId;
+      if (!options.token) await writeConfig(config);
+    }
+    selected = pendingRecords(records, config);
+    if (options.since) {
+      const cutoff = parseSince(options.since);
+      selected = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
+    }
+    if (!selected.length) {
       console.log(chalk.yellow("no new Claude Code usage records to sync."));
       return;
     }
-    result = await postIngest(apiBase, token, buildPayload(selected, version));
+    result = await post();
   }
 
   if (!result.accepted) throw new Error("server did not accept the upload");
@@ -201,16 +380,21 @@ export async function runSync(options: SyncOptions): Promise<void> {
   if (options.token !== undefined && !/^cu_live_[a-f0-9]{48}$/.test(options.token)) {
     throw new Error("invalid --token");
   }
-  // Headless credentials are per-run. Never read, replace or remove another
-  // account's saved token, identity or watermark.
-  const stored = options.token ? null : await readConfig();
+  // Only the same credential on the same server may reuse a local checkpoint.
+  const saved = await readConfig();
+  if (!options.dryRun && saved?.localMachineId && getMachineId(false) !== saved.localMachineId) {
+    throw new Error("The machine ID changed inside this sync folder. Restore the original folder or link another computer separately.");
+  }
+  if (saved && saved.apiBase.replace(/\/$/, "") === "https://claudeusage.com" && apiBase === DEFAULT_API) {
+    saved.apiBase = DEFAULT_API;
+  }
+  const stored = options.token && (saved?.token !== options.token ||
+    saved.apiBase.replace(/\/$/, "") !== apiBase) ? null : saved;
   const savedBase = stored?.apiBase.replace(/\/$/, "");
-  if (stored && savedBase === "https://claudeusage.com" && apiBase === DEFAULT_API) {
-    stored.apiBase = DEFAULT_API;
-  } else if (stored && savedBase !== apiBase && !options.dryRun) {
+  if (stored && savedBase !== apiBase && !options.dryRun) {
     throw new Error("Saved account uses a different API. Use a separate CLAUDEUSAGE_CONFIG_DIR.");
   }
-  if (stored?.username) {
+  if (!options.token && stored?.username) {
     console.log(`signed in as @${stored.username}. Wrong account? Run npx claudeusage-sync unlink`);
   }
 
@@ -218,7 +402,7 @@ export async function runSync(options: SyncOptions): Promise<void> {
   const records: RawRecord[] = [];
   try {
     for await (const record of streamAllRecords(resolveClaudeDir())) {
-      if (Date.parse(record.timestamp) >= cutoff) records.push(record);
+      records.push(record);
     }
     spinner.succeed(`read ${records.length} records from ${resolveClaudeDir()}`);
   } finally {
@@ -226,24 +410,24 @@ export async function runSync(options: SyncOptions): Promise<void> {
   }
 
   if (options.dryRun) {
-    printDryRun(pendingRecords(records, options.since || options.full ? undefined : stored ?? undefined));
+    const preview = options.full || options.since ? dedupe(records) : pendingRecords(records, stored ?? undefined);
+    printDryRun(preview.filter(row => Date.parse(row.timestamp) >= cutoff));
     return;
   }
-  if (!records.length && options.since) {
+  if (options.since && !records.some(row => Date.parse(row.timestamp) >= cutoff)) {
     console.log(chalk.yellow("no records in the requested date range."));
     return;
   }
 
-  const config = options.token ? { apiBase, token: options.token } : stored ?? await authorize(apiBase);
+  const config = options.token ? { ...stored, apiBase, token: options.token } : stored ?? await authorize(apiBase);
   try {
     await syncAccount(config, records, options);
   } catch (error) {
     if (error instanceof NeedsReauth) {
       if (options.token) throw new Error("Sync token rejected. Provide a valid --token.");
       console.log(chalk.yellow("Sync token rejected. Approve the device again."));
-      // Authorization can switch accounts. Recheck coverage with the new token
-      // and the original date-filtered records, never the previous account's cursor.
-      await syncAccount(await authorize(apiBase), records, options);
+      // Preserve the checkpoint only if the same account approved the new token.
+      await syncAccount(await authorize(apiBase, config), records, options);
       return;
     }
     if (error instanceof RateLimited) throw new Error(`rate-limited. retry in ${error.retryAfterSec}s.`);

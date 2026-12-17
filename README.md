@@ -54,6 +54,8 @@ type IngestPayload = {
   schema: 1;
   os: "darwin" | "linux" | "win32";
   machineId: string;       // one-way SHA-256 hash, see below
+  previousBatchId?: string | null; // receipt from the last accepted upload
+  windowEndKey?: string;   // one-way hash for messages at the same instant
   windowStart: string;     // ISO timestamp of the earliest record in this sync
   windowEnd: string;       // ISO timestamp of the latest record in this sync
   sessionCount: number;    // distinct sessions in the window
@@ -89,21 +91,28 @@ your Claude files) and [`src/aggregate/payload.ts`](./src/aggregate/payload.ts):
 - **Your code, file contents, or raw JSONL lines** — nothing from the files is forwarded.
 - **File paths, project directory names, or repo names.** Project folders locate
   files. Check custom model identifiers in the dry run, since those are uploaded.
-- **Individual message, request, or session ids** — these are used locally for
-  de-duplication and the incremental-sync watermark; the payload carries only *counts*.
+- **Raw message, request and session IDs.** The CLI uses these locally to count
+  messages and sessions once. Only the last message and request pair contributes
+  a one-way hash to the upload.
 - **Email and sign-in provider.** Browser approval handles your account identity.
 - **Your raw hostname or OS username** — see `machineId` below.
 
 ### Two fields that deserve a plain explanation
 
-- **`machineId`** is `SHA-256(hostname + ":" + osUsername)` — a one-way hash computed on
-  your machine (see [`src/auth/machine.ts`](./src/auth/machine.ts)). Your real hostname and
-  username stay on the device. The server uses the hash to
-  check for repeat uploads on that machine. Keep a single copy of each session archive across computers. During the initial
+- **`machineId`** is a one-way hash based on your system identifier and OS username.
+  Existing linked installations keep the earlier hostname-based ID. Regular syncs keep
+  the ID in `~/.claudeusage/machine-id` to preserve the upload history on a rename.
+  Your system identifier, hostname and OS username stay local.
+  The CLI stores a separate hash of the operating system’s machine ID and username in
+  `machine-owner` when available. It stays local. A folder from another computer
+  stops the sync with a warning. Use a separate `CLAUDEUSAGE_CONFIG_DIR` and
+  approve each computer separately. Older folders get this check on the first
+  regular sync. During the initial
   device-auth request the CLI also sends `SHA-256(hostname)` for the same purpose.
 - **Timestamps.** The payload contains coarse time bounds only: the `windowStart` /
   `windowEnd` of the sync, and the first/last message time per model per day. There is no
-  per-message timestamp and no minute-by-minute activity log. Public profile pages round
+  per-message timestamp and no minute-by-minute activity log. A one-way hash of
+  the last message and request IDs lets retries distinguish messages that share a timestamp. Public profile pages round
   these to the day (and at most the hour for day-detail views).
 
 Your sync token (`cu_live_...`) is your credential. It is stored locally at
@@ -163,7 +172,7 @@ These apply to the default sync command:
 | --------------------- | ----------- |
 | `--dry-run`           | Preview local days, active hours and model totals without checking the server or uploading. |
 | `--full` | Compare all available local records with the last upload from this machine. |
-| `--since <YYYY-MM-DD>` | Only read records on or after this date (overrides the saved watermark). |
+| `--since <YYYY-MM-DD>` | Upload from this date. If older records are unsent, run a normal sync first. |
 | `--token <token>`     | Use this sync token instead of the browser device flow (headless / CI). |
 | `--version`           | Print the installed CLI version. |
 | `--help`              | Show usage. |
@@ -218,6 +227,13 @@ npx claudeusage-sync --token="$SYNC_TOKEN"
 An explicit token applies only to this run. It leaves your local account and sync
 checkpoint untouched. If the server rejects it, the command exits with an error
 without opening a browser.
+
+The server tells machines apart by `machineId`. Containers without a stable system
+identifier need a fixed hostname, and two of them with the same hostname and OS
+username share one machine ID. A copied or changed system identity can trigger
+a warning. A token run never creates an identity file. When the account has usage
+but the machine has no known window or checkpoint, `--token`, `--full` and `--since`
+stop to avoid uploading the same history twice.
 
 ---
 
