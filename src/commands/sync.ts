@@ -25,6 +25,8 @@ import { resolveClaudeDir } from "../parse/paths.js";
 
 const DEFAULT_API = "https://www.claudeusage.com";
 const { version } = readPackageInfo(import.meta.url);
+// The server refuses an upload that ends more than this far ahead of its clock.
+const MAX_CLOCK_LEAD_MS = 5 * 60_000;
 
 export type SyncOptions = {
   dryRun?: boolean;
@@ -86,6 +88,27 @@ export function pendingRecords(records: RawRecord[], cursor?: Cursor): RawRecord
     }
   }
   return selected;
+}
+
+// The latest time a record may have and still be uploaded. Usually that is this
+// computer's own time, so a clock that is a little fast changes nothing. A clock
+// too fast for the server would block every upload, so then the server's counts.
+export function latestUploadTime(localNow: number, serverNow: number): number {
+  return localNow - serverNow > MAX_CLOCK_LEAD_MS ? serverNow : localNow;
+}
+
+// Leaves out records dated after the limit, which a wrong clock can write. One
+// of them would make the server refuse the whole upload. They must go before
+// the checkpoint moves: past it, all records made until that date would look
+// already sent. Once their date has passed, a normal sync uploads them.
+export function withoutFutureRecords(records: RawRecord[], limit: number): RawRecord[] {
+  const usable = records.filter(row => Date.parse(row.timestamp) <= limit);
+  const skipped = records.length - usable.length;
+  if (skipped) {
+    console.log(chalk.yellow(`skipped ${skipped} ${skipped === 1 ? "record" : "records"} dated in the future. ` +
+      "Check this computer's clock. A sync after that date uploads what was skipped."));
+  }
+  return usable;
 }
 
 // What is left to upload once the server has said what it holds for this
@@ -304,7 +327,10 @@ async function syncAccount(
       if (!options.token) await writeConfig(config);
     }
   }
-  let selected = recordsAfterProbe(records, config, coverage);
+  // Only the upload leaves future records out. The checks above need them to
+  // recognize an earlier upload when this computer's clock is now too slow.
+  const uploadable = withoutFutureRecords(records, latestUploadTime(Date.now(), coverage.serverNow));
+  let selected = recordsAfterProbe(uploadable, config, coverage);
   if (options.since) {
     const cutoff = parseSince(options.since);
     const inRange = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
@@ -348,7 +374,7 @@ async function syncAccount(
       config.lastSyncMessageId = confirmed.lastSyncMessageId;
       if (!options.token) await writeConfig(config);
     }
-    selected = pendingRecords(records, config);
+    selected = pendingRecords(uploadable, config);
     if (options.since) {
       const cutoff = parseSince(options.since);
       selected = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
@@ -410,7 +436,8 @@ export async function runSync(options: SyncOptions): Promise<void> {
   }
 
   if (options.dryRun) {
-    const preview = options.full || options.since ? dedupe(records) : pendingRecords(records, stored ?? undefined);
+    const uploadable = withoutFutureRecords(records, Date.now());
+    const preview = options.full || options.since ? dedupe(uploadable) : pendingRecords(uploadable, stored ?? undefined);
     printDryRun(preview.filter(row => Date.parse(row.timestamp) >= cutoff));
     return;
   }

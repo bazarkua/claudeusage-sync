@@ -137,6 +137,13 @@ Browser approval starts the sync. The terminal does not ask for a second confirm
 Run the same command on a second machine and approve it with the same account.
 The CLI checks each machine separately. Previously accepted time windows stay closed,
 so updates do not backfill older subagent records into those windows.
+Records dated in the future, which a wrong computer clock can write, are skipped with
+a warning. They upload once their date has passed.
+
+Uploading needs an active trial or plan on [claudeusage.com](https://claudeusage.com/billing).
+Without one the server refuses the upload and this computer stays linked. The first sync
+with a plan sends everything since the last accepted upload that is still on this
+computer. Claude Code deletes its logs after 30 days by default.
 
 Want to see what would be sent without uploading? Use `--dry-run`:
 

@@ -110,6 +110,20 @@ test("--since cannot advance over an unsent day", async t => {
   assert.equal(posts.length, 0);
 });
 
+test("a record from the future is left out and the rest still uploads", async t => {
+  const future = { ...row(9), timestamp: new Date(Date.now() + 30 * 86_400_000).toISOString() };
+  // The first upload conflicts, so the retry must leave the record out as well.
+  const { posts, dir } = await syncFixture(t, [row(1), row(2), row(3), future], row(1).timestamp, { end: row(2).timestamp });
+  const log = t.mock.method(console, "log", () => {});
+  await runSync({});
+  assert.deepEqual(posts.map(p => [p.windowStart, p.windowEnd]),
+    [[row(2).timestamp, row(3).timestamp], [row(3).timestamp, row(3).timestamp]]);
+  assert.equal(JSON.parse(await readFile(join(dir, "config.json"), "utf8")).lastSyncAt, row(3).timestamp);
+  const lines = log.mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes("future"));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /skipped 1 record dated in the future/);
+});
+
 test("a stale overlap retry never sends counted rows", async t => {
   const { posts } = await syncFixture(t, [row(1), row(2), row(3)], row(2).timestamp, true);
   await runSync({ full: true });

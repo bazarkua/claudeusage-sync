@@ -1,0 +1,29 @@
+name: Publish
+
+# Publishes to npm when a version tag is pushed, such as v0.4.5. npm trusts this file
+# (package settings, "Trusted Publisher"), so no password or token is stored here.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # Node 24 comes with an npm version that can publish this way.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Check that the tag matches the package version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - run: npm ci
+      - run: npm run build
+      - run: node --test tests/*.test.mjs
+      - run: npm publish

@@ -23,7 +23,10 @@ const coverageResponseSchema = z.object({
   machineWindowKey: z.string().nullish(),
 });
 
-export type Coverage = z.infer<typeof coverageResponseSchema>;
+export type Coverage = z.infer<typeof coverageResponseSchema> & {
+  // The server's clock in milliseconds, or NaN when the reply has no date.
+  serverNow: number;
+};
 
 export class NeedsReauth extends Error {
   constructor() {
@@ -47,6 +50,14 @@ export class IngestConflict extends Error {
   ) {
     super(code);
     this.name = "IngestConflict";
+  }
+}
+
+function parseBody(text: string): { error?: unknown; detail?: unknown } {
+  try {
+    return JSON.parse(text) ?? {};
+  } catch {
+    return {};
   }
 }
 
@@ -90,9 +101,13 @@ export async function postIngest(
   }
 
   if (!response.ok) {
-    throw new Error(
-      `ingest failed: ${response.status} ${await response.text().catch(() => "")}`,
-    );
+    const text = await response.text().catch(() => "");
+    // Without a plan the server sends one sentence for the user to read.
+    if (response.status === 403) {
+      const { error, detail } = parseBody(text);
+      if (error === "billing_required" && typeof detail === "string") throw new Error(detail);
+    }
+    throw new Error(`ingest failed: ${response.status} ${text}`);
   }
 
   return ingestResponseSchema.parse(await response.json());
@@ -130,5 +145,8 @@ export async function getCoverage(
     );
   }
 
-  return coverageResponseSchema.parse(await response.json());
+  return {
+    ...coverageResponseSchema.parse(await response.json()),
+    serverNow: Date.parse(response.headers.get("date") ?? ""),
+  };
 }

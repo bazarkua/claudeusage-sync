@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { buildPayload, latestWatermark } from "../dist/aggregate/payload.js";
+import { postIngest } from "../dist/api/ingest-client.js";
 import { getMachineId, pinMachineId } from "../dist/auth/machine.js";
-import { parseSince, pendingRecords, recordsAfterProbe } from "../dist/commands/sync.js";
+import { latestUploadTime, parseSince, pendingRecords, recordsAfterProbe, withoutFutureRecords } from "../dist/commands/sync.js";
 import { computeHoursActive } from "../dist/parse/hours.js";
 
 function record(messageId, minute, outputTokens) {
@@ -43,6 +44,27 @@ test("same-time messages past the stored key still sync", () => {
   const second = record("b", "00", 2);
   const selected = pendingRecords([second, first], latestWatermark([first]));
   assert.deepEqual(selected.map((row) => row.messageId), ["b"]);
+});
+
+test("records from the future wait for their date and are then counted once", () => {
+  // The last line of message "b" is dated after the first sync.
+  const records = [record("a", "00", 10), record("b", "02", 1), record("b", "30", 90), record("c", "40", 7), record("d", "20", 5)];
+  const sync = (time, cursor) => pendingRecords(withoutFutureRecords(records, Date.parse(`2026-12-01T12:${time}:00.000Z`)), cursor);
+  const first = sync("10");
+  const second = sync("25", latestWatermark(first));
+  const third = sync("50", latestWatermark(second));
+  assert.deepEqual([first, second, third].map(rows => rows.map(row => row.messageId)), [["a", "b"], ["d"], ["b", "c"]]);
+  const total = field => [...first, ...second, ...third].reduce((sum, row) => sum + row[field], 0);
+  assert.equal(total("outputTokens"), 10 + 90 + 7 + 5);
+  assert.equal(total("inputTokens"), 4 * 10);
+});
+
+test("the server clock decides only when this computer runs more than five minutes ahead", () => {
+  const minute = 60_000;
+  assert.equal(latestUploadTime(105 * minute, 100 * minute), 105 * minute);
+  assert.equal(latestUploadTime(106 * minute, 100 * minute), 100 * minute);
+  assert.equal(latestUploadTime(50 * minute, 100 * minute), 50 * minute);
+  assert.equal(latestUploadTime(50 * minute, NaN), 50 * minute);
 });
 
 test("invalid --since calendar dates cannot roll into another month", () => {
@@ -90,5 +112,17 @@ test("the machine id is stored once and survives a hostname change", async () =>
     if (saved === undefined) delete process.env.CLAUDEUSAGE_CONFIG_DIR;
     else process.env.CLAUDEUSAGE_CONFIG_DIR = saved;
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a refusal for a missing plan shows the server's sentence, any other refusal its status", async (t) => {
+  const replies = [
+    ['{"error":"billing_required","detail":"Syncing needs a plan."}', "Syncing needs a plan."],
+    ['{"error":"other"}', 'ingest failed: 403 {"error":"other"}'],
+    ["<html>blocked</html>", "ingest failed: 403 <html>blocked</html>"],
+  ];
+  for (const [body, message] of replies) {
+    t.mock.method(globalThis, "fetch", async () => new Response(body, { status: 403 }));
+    await assert.rejects(postIngest("http://localhost", "token", {}), { message });
   }
 });
