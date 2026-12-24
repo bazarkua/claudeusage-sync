@@ -1,17 +1,18 @@
 import chalk from "chalk";
-import ora from "ora";
 
 import { buildPayload, hashWatermark, latestWatermark } from "../aggregate/payload.js";
+import { detailPieces } from "../aggregate/price-detail.js";
 import {
   getCoverage,
   type Coverage,
   IngestConflict,
   NeedsReauth,
   postIngest,
+  postMissingDetail,
   RateLimited,
 } from "../api/ingest-client.js";
 import { getMachineId, hasMachineOwner, legacyMachineId, pinMachineId, systemMachineId } from "../auth/machine.js";
-import { readConfig, writeConfig, type Config } from "../auth/config.js";
+import { ConfigUnreadable, readConfig, saveProgress, writeConfig, type Config } from "../auth/config.js";
 import { runDeviceFlow, type DeviceIdentity } from "../auth/device-flow.js";
 import { readPackageInfo } from "../package.js";
 import {
@@ -19,20 +20,36 @@ import {
   detectOutputTokenUndercount,
   recordWatermarkKey,
 } from "../parse/dedupe.js";
-import { streamAllRecords, type RawRecord } from "../parse/jsonl.js";
+import { FAILED_REQUEST_MODEL, type RawRecord } from "../parse/jsonl.js";
 import { toLocalDateKey } from "../parse/hours.js";
+import { MAX_HELD_MINUTES, readLogs, type LogRead } from "../parse/read-logs.js";
 import { resolveClaudeDir } from "../parse/paths.js";
+import { startSpinner } from "../spinner.js";
 
 const DEFAULT_API = "https://www.claudeusage.com";
 const { version } = readPackageInfo(import.meta.url);
 // The server refuses an upload that ends more than this far ahead of its clock.
 const MAX_CLOCK_LEAD_MS = 5 * 60_000;
+// A recent-files read goes back this far before the checkpoint. It must reach the
+// start of the checkpoint's day, so that a session of that day is not counted twice.
+const RECENT_FILES_MARGIN_MS = 48 * 60 * 60_000;
 
 export type SyncOptions = {
+  // Started by the Claude Code hook with nobody watching: never opens a browser, and throws every
+  // problem as it is, so that the background run can sort it (src/auto/run.ts).
+  auto?: boolean;
   dryRun?: boolean;
   full?: boolean;
+  // For background syncs: read only recently changed files when that is safe.
+  recentOnly?: boolean;
   since?: string;
   token?: string;
+};
+
+export type SyncResult = {
+  uploaded: boolean;
+  // What the server said about the plan. An older server does not say it.
+  plan?: Coverage["plan"];
 };
 
 export function parseSince(value: string): number {
@@ -44,23 +61,33 @@ export function parseSince(value: string): number {
   return date.getTime();
 }
 
+// What the server holds under one of the ids of this computer.
+type MachineCoverage = { id: string; coverage: Coverage };
+
 type Cursor = Pick<Config, "lastSyncAt" | "lastSyncMessageId">;
+
+// Tells for each record whether the cursor covers it, so whether it was sent. A
+// cursor without a message key covers every message at its instant.
+function coveredBy(cursor: Cursor | undefined): (record: RawRecord) => boolean {
+  if (!cursor?.lastSyncAt) return () => false;
+  const { lastSyncMessageId } = cursor;
+  const lastSyncAt = new Date(cursor.lastSyncAt).toISOString();
+  return record => record.timestamp < lastSyncAt ||
+    (record.timestamp === lastSyncAt && (!lastSyncMessageId || recordWatermarkKey(record) <= lastSyncMessageId));
+}
 
 // A streaming request can produce multiple lines straddling the checkpoint.
 // Once an earlier line was counted, uploading the final cumulative counters
 // again would count the same input and message twice.
 export function pendingRecords(records: RawRecord[], cursor?: Cursor): RawRecord[] {
-  if (!cursor?.lastSyncAt) return dedupe(records);
-  const { lastSyncMessageId } = cursor;
-  const lastSyncAt = new Date(cursor.lastSyncAt).toISOString();
+  const isCovered = coveredBy(cursor);
   const counted = new Map<string, RawRecord>();
   const daySessions = new Set<string>();
   const sessionKey = (record: RawRecord) => toLocalDateKey(new Date(record.timestamp)) + ":" + record.sessionId;
   const pending: RawRecord[] = [];
   for (const record of records) {
-    const key = recordWatermarkKey(record);
-    if (record.timestamp < lastSyncAt ||
-        (record.timestamp === lastSyncAt && (!lastSyncMessageId || key <= lastSyncMessageId))) {
+    if (isCovered(record)) {
+      const key = recordWatermarkKey(record);
       const prior = counted.get(key);
       if (!prior || record.outputTokens > prior.outputTokens) counted.set(key, record);
       if (record.sessionId) daySessions.add(sessionKey(record));
@@ -73,12 +100,16 @@ export function pendingRecords(records: RawRecord[], cursor?: Cursor): RawRecord
     const prior = counted.get(recordWatermarkKey(record));
     if (prior) {
       if (record.outputTokens <= prior.outputTokens) continue;
+      const cacheCreateTokens = Math.max(0, record.cacheCreateTokens - prior.cacheCreateTokens);
       selected.push({
         ...record,
         continuation: true,
         sessionId: "",
         inputTokens: Math.max(0, record.inputTokens - prior.inputTokens),
-        cacheCreateTokens: Math.max(0, record.cacheCreateTokens - prior.cacheCreateTokens),
+        cacheCreateTokens,
+        // The server refuses a one-hour part that is larger than the whole.
+        cacheCreate1hTokens: Math.min(cacheCreateTokens,
+          Math.max(0, record.cacheCreate1hTokens - prior.cacheCreate1hTokens)),
         cacheReadTokens: Math.max(0, record.cacheReadTokens - prior.cacheReadTokens),
         outputTokens: record.outputTokens - prior.outputTokens,
       });
@@ -109,6 +140,28 @@ export function withoutFutureRecords(records: RawRecord[], limit: number): RawRe
       "Check this computer's clock. A sync after that date uploads what was skipped."));
   }
   return usable;
+}
+
+// The records that this sync may upload, and whether newer ones have to wait. A
+// message with an earlier time may not be in its file yet, and once the checkpoint
+// is past that time, it would be lost. The checks before an upload use all records,
+// because an earlier version also uploaded failed requests as messages.
+function uploadableRecords(logs: LogRead, limit: number): { held: boolean; uploadable: RawRecord[] } {
+  const usage = withoutFutureRecords(logs.records, limit).filter(row => row.model !== FAILED_REQUEST_MODEL);
+  const uploadable = usage.filter(row => Date.parse(row.timestamp) <= logs.completeUntil);
+  return { held: uploadable.length < usage.length, uploadable };
+}
+
+function printSomeUsageWaits() {
+  console.log(`Some usage from the last ${MAX_HELD_MINUTES} minutes goes up with your next sync, ` +
+    "because Claude Code may still be writing a response.");
+}
+
+function printNothingToUpload(held: boolean) {
+  console.log(chalk.yellow(held
+    ? "Your newest usage can't be uploaded yet: Claude Code may still be writing a response. " +
+      `Run the same command again when it is done, or in ${MAX_HELD_MINUTES} minutes.`
+    : "no new Claude Code usage records to sync."));
 }
 
 // What is left to upload once the server has said what it holds for this
@@ -254,11 +307,52 @@ function isAfter(a: ServerCursor, b: ServerCursor): boolean {
   return !a.lastSyncMessageId || a.lastSyncMessageId > b.lastSyncMessageId;
 }
 
+// Whether the recently changed files alone lead to the same upload as all files.
+// Everything in an older file is before the checkpoint, so it was sent. That says
+// nothing when the server lost the data or has an older window, and the checks in
+// syncAccount need the record of the checkpoint and of the last receipt.
+function recentFilesAreEnough(records: RawRecord[], checkpoint: Cursor, coverage: Coverage): boolean {
+  const { lastSyncAt, lastSyncMessageId } = checkpoint;
+  if (!coverage.hasData || coverage.uploadsWithoutDetail?.length || !lastSyncAt || !coverage.machineWindowEnd ||
+      Date.parse(coverage.machineWindowEnd) < Date.parse(lastSyncAt)) return false;
+  return !confirmedCursor(records, coverage).unknownKey &&
+    records.some(row => Date.parse(row.timestamp) === Date.parse(lastSyncAt) &&
+      (!lastSyncMessageId || recordWatermarkKey(row) === lastSyncMessageId));
+}
+
+// Before version 0.5.0 an upload did not say which tokens have their own price, so
+// the server's cost of that usage is too low. This sends the missing part from the
+// logs that are still here. The server takes it once. Whatever goes wrong, new
+// usage still uploads, and the next sync tries again.
+async function correctEarlierUploads(config: Config, records: RawRecord[], machines: MachineCoverage[]): Promise<void> {
+  if (!machines.some(({ coverage }) => coverage.uploadsWithoutDetail?.length)) return;
+  const times = new Set(records.map(row => row.timestamp));
+  let corrected = 0;
+  for (const { id, coverage: { machineWindowEnd, uploadsWithoutDetail = [] } } of machines) {
+    // An upload starts and ends with one of its messages. When neither is in these
+    // logs, it came from another log folder, and these messages were not in it.
+    const uploads = uploadsWithoutDetail
+      .map(({ start, end, subagents }) => ({ end: new Date(end).toISOString(), start: new Date(start).toISOString(), subagents }))
+      .filter(({ start, end }) => times.has(start) || times.has(end));
+    if (!machineWindowEnd || !uploads.length) continue;
+    const pieces = detailPieces(dedupe(records.filter(row => uploads.some(({ start, end, subagents }) =>
+      row.timestamp >= start && row.timestamp <= end && (subagents || !row.subagentFile)))));
+    try {
+      corrected += await postMissingDetail(config.apiBase, config.token, { machineId: id, pieces, windowEnd: machineWindowEnd });
+    } catch {
+      console.log(chalk.gray("Could not correct the cost of earlier days. The next sync tries again."));
+    }
+  }
+  if (corrected) {
+    console.log(`corrected the estimated cost of ${corrected} earlier ${corrected === 1 ? "day" : "days"}`);
+  }
+}
+
 async function syncAccount(
   config: Config,
-  records: RawRecord[],
+  logs: LogRead,
   options: SyncOptions,
-): Promise<void> {
+): Promise<SyncResult> {
   const { apiBase, token } = config;
   const checkpoint = config.lastSyncAt && new Date(config.lastSyncAt).toISOString();
   const migrating = !hasMachineOwner();
@@ -266,7 +360,10 @@ async function syncAccount(
   // --token without changing the local checkpoint. Always check the server.
   let machineId = getMachineId(false, Boolean(checkpoint));
   let coverage = await getCoverage(apiBase, token, machineId);
-  const windows = [coverage];
+  const complete = logs.partial && !recentFilesAreEnough(logs.records, config, coverage)
+    ? await readLogs(resolveClaudeDir()) : logs;
+  const { partial, records } = complete;
+  const machines: MachineCoverage[] = [{ id: machineId, coverage }];
   let closedAt: string | undefined;
   if (coverage.hasData) {
     // This computer may also have uploaded under its other ids: a headless
@@ -276,7 +373,7 @@ async function syncAccount(
     const cursors = [best.cursor];
     for (const id of otherMachineIds(machineId)) {
       const other = await getCoverage(apiBase, token, id);
-      windows.push(other);
+      machines.push({ id, coverage: other });
       const cursor = confirmedCursor(records, other, config, false);
       cursors.push(cursor);
       if (isAfter(cursor, best.cursor)) best = { id, coverage: other, cursor };
@@ -298,7 +395,7 @@ async function syncAccount(
   if (checkpoint && migrating &&
       !records.some(row => row.timestamp === checkpoint &&
         (!config.lastSyncMessageId || recordWatermarkKey(row) === config.lastSyncMessageId)) &&
-      !windows.some(window => holdsCheckpoint(window, config))) {
+      !machines.some(machine => holdsCheckpoint(machine.coverage, config))) {
     throw new Error("Unable to match the saved sync checkpoint to this computer. Check the sync folder before uploading.");
   }
   const confirmed = confirmedCursor(records, coverage, config);
@@ -315,7 +412,7 @@ async function syncAccount(
     const pinned = pinMachineId(machineId);
     if (pinned && config.localMachineId !== pinned) {
       config.localMachineId = pinned;
-      await writeConfig(config);
+      await saveProgress(config);
     }
   }
   // A confirmed instant with no recoverable key is closed. Replaying just
@@ -324,12 +421,15 @@ async function syncAccount(
     if (config.lastSyncAt !== cursor.lastSyncAt || config.lastSyncMessageId !== cursor.lastSyncMessageId) {
       config.lastSyncAt = cursor.lastSyncAt;
       config.lastSyncMessageId = cursor.lastSyncMessageId;
-      if (!options.token) await writeConfig(config);
+      if (!options.token) await saveProgress(config);
     }
   }
+  // The server takes a correction once, so it must come from all logs.
+  if (!partial) await correctEarlierUploads(config, records, machines);
+
   // Only the upload leaves future records out. The checks above need them to
   // recognize an earlier upload when this computer's clock is now too slow.
-  const uploadable = withoutFutureRecords(records, latestUploadTime(Date.now(), coverage.serverNow));
+  const { held, uploadable } = uploadableRecords(complete, latestUploadTime(Date.now(), coverage.serverNow));
   let selected = recordsAfterProbe(uploadable, config, coverage);
   if (options.since) {
     const cutoff = parseSince(options.since);
@@ -340,8 +440,8 @@ async function syncAccount(
     selected = inRange;
   }
   if (selected.length === 0) {
-    console.log(chalk.yellow("no new Claude Code usage records to sync."));
-    return;
+    printNothingToUpload(held);
+    return { uploaded: false, plan: coverage.plan };
   }
 
   if (detectOutputTokenUndercount(selected)) {
@@ -355,6 +455,7 @@ async function syncAccount(
   const post = () => postIngest(apiBase, token, {
     ...buildPayload(selected, version, machineId),
     previousBatchId: coverage.machineBatchId,
+    trigger: options.auto ? "auto" : "manual",
   });
   let result;
   try {
@@ -372,47 +473,53 @@ async function syncAccount(
     if (!config.lastSyncAt || Date.parse(confirmed.lastSyncAt) >= Date.parse(config.lastSyncAt)) {
       config.lastSyncAt = confirmed.lastSyncAt;
       config.lastSyncMessageId = confirmed.lastSyncMessageId;
-      if (!options.token) await writeConfig(config);
+      if (!options.token) await saveProgress(config);
     }
     selected = pendingRecords(uploadable, config);
     if (options.since) {
       const cutoff = parseSince(options.since);
       selected = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
     }
-    if (!selected.length) {
-      console.log(chalk.yellow("no new Claude Code usage records to sync."));
-      return;
+    if (selected.length === 0) {
+      printNothingToUpload(held);
+      return { uploaded: false, plan: coverage.plan };
     }
     result = await post();
   }
 
   if (!result.accepted) throw new Error("server did not accept the upload");
   if (!options.token) {
-    await writeConfig({
+    const now = new Date().toISOString();
+    await saveProgress({
       ...config,
       ...latestWatermark(selected),
-      consentAcceptedAt: config.consentAcceptedAt ?? new Date().toISOString(),
+      consentAcceptedAt: config.consentAcceptedAt ?? now,
+      lastUploadAt: now,
     });
   }
   console.log(chalk.green(result.duplicate
     ? "already synced; duplicate upload ignored"
     : `synced ${result.newRecords} day-buckets (${result.messageCount} messages)`));
+  if (held) printSomeUsageWaits();
   console.log(chalk.bold("\nprofile:"), chalk.hex("#d97757")(`${apiBase}/dashboard`));
+  return { uploaded: true, plan: coverage.plan };
 }
 
-export async function runSync(options: SyncOptions): Promise<void> {
+// null: the server was not asked, as in a preview or without a record in the date range.
+export async function runSync(options: SyncOptions): Promise<SyncResult | null> {
   const apiBase = (process.env.CLAUDEUSAGE_API ?? DEFAULT_API).replace(/\/$/, "");
   const cutoff = options.since === undefined ? -Infinity : parseSince(options.since);
   if (options.token !== undefined && !/^cu_live_[a-f0-9]{48}$/.test(options.token)) {
     throw new Error("invalid --token");
   }
   // Only the same credential on the same server may reuse a local checkpoint.
-  const saved = await readConfig();
+  const saved = await readConfig().catch((error: unknown) => {
+    // A run with its own token does not need the saved sign-in.
+    if (options.token && error instanceof ConfigUnreadable) return null;
+    throw error;
+  });
   if (!options.dryRun && saved?.localMachineId && getMachineId(false) !== saved.localMachineId) {
     throw new Error("The machine ID changed inside this sync folder. Restore the original folder or link another computer separately.");
-  }
-  if (saved && saved.apiBase.replace(/\/$/, "") === "https://claudeusage.com" && apiBase === DEFAULT_API) {
-    saved.apiBase = DEFAULT_API;
   }
   const stored = options.token && (saved?.token !== options.token ||
     saved.apiBase.replace(/\/$/, "") !== apiBase) ? null : saved;
@@ -424,38 +531,45 @@ export async function runSync(options: SyncOptions): Promise<void> {
     console.log(`signed in as @${stored.username}. Wrong account? Run npx claudeusage-sync unlink`);
   }
 
-  const spinner = ora("reading Claude Code session files...").start();
-  const records: RawRecord[] = [];
+  const spinner = startSpinner("reading Claude Code session files...");
+  const changedSince = options.recentOnly && stored?.lastSyncAt
+    ? Date.parse(stored.lastSyncAt) - RECENT_FILES_MARGIN_MS : undefined;
+  let logs: LogRead;
   try {
-    for await (const record of streamAllRecords(resolveClaudeDir())) {
-      records.push(record);
+    logs = await readLogs(resolveClaudeDir(), changedSince);
+    if (!logs.partial && !logs.records.length) {
+      throw new Error(`No Claude Code usage found in ${resolveClaudeDir()}. If Claude Code keeps its files in ` +
+        'another folder, set CLAUDE_CONFIG_DIR to that folder. It is the one that has "projects" inside.');
     }
-    spinner.succeed(`read ${records.length} records from ${resolveClaudeDir()}`);
+    spinner.succeed(`read ${logs.records.length} records from ${resolveClaudeDir()}`);
   } finally {
     spinner.stop();
   }
+  const { records } = logs;
 
   if (options.dryRun) {
-    const uploadable = withoutFutureRecords(records, Date.now());
+    const { held, uploadable } = uploadableRecords(logs, Date.now());
     const preview = options.full || options.since ? dedupe(uploadable) : pendingRecords(uploadable, stored ?? undefined);
     printDryRun(preview.filter(row => Date.parse(row.timestamp) >= cutoff));
-    return;
+    if (held) printSomeUsageWaits();
+    return null;
   }
   if (options.since && !records.some(row => Date.parse(row.timestamp) >= cutoff)) {
     console.log(chalk.yellow("no records in the requested date range."));
-    return;
+    return null;
   }
 
+  if (options.auto && !stored) throw new NeedsReauth();
   const config = options.token ? { ...stored, apiBase, token: options.token } : stored ?? await authorize(apiBase);
   try {
-    await syncAccount(config, records, options);
+    return await syncAccount(config, logs, options);
   } catch (error) {
+    if (options.auto) throw error;
     if (error instanceof NeedsReauth) {
       if (options.token) throw new Error("Sync token rejected. Provide a valid --token.");
       console.log(chalk.yellow("Sync token rejected. Approve the device again."));
       // Preserve the checkpoint only if the same account approved the new token.
-      await syncAccount(await authorize(apiBase, config), records, options);
-      return;
+      return await syncAccount(await authorize(apiBase, config), logs, options);
     }
     if (error instanceof RateLimited) throw new Error(`rate-limited. retry in ${error.retryAfterSec}s.`);
     if (error instanceof IngestConflict && error.code === "ingest_in_progress") {

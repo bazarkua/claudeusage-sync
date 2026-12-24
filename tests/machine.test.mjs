@@ -28,6 +28,8 @@ test("a machine file copied from another computer cannot silently reuse its wind
 
 test("preview and token runs leave no machine file", async t => {
   const dir = await home(t);
+  await writeFile(join(process.env.CLAUDE_CONFIG_DIR, "projects", "demo", "a.jsonl"),
+    JSON.stringify({ model: "claude-sonnet-4-6", ...row(1) }));
   await runSync({ dryRun: true });
   await assert.rejects(access(join(dir, "machine-id")), { code: "ENOENT" });
   process.env.CLAUDEUSAGE_API = "http://127.0.0.1:1";
@@ -93,7 +95,7 @@ async function syncFixture(t, rows, checkpoint, conflict = false, window = rows[
 }
 
 const row = (day, messageId = String(day), output = 1) => ({
-  messageId, timestamp: new Date(2026, 11, day, 12).toISOString(),
+  messageId, timestamp: new Date(2026, 11, day, 12).toISOString(), stop_reason: "end_turn",
   usage: { input_tokens: 10, output_tokens: output },
 });
 
@@ -189,11 +191,11 @@ test("legacy checkpoint comparisons use the instant", async t => {
   assert.deepEqual(posts.map(p => p.windowStart), [row(3).timestamp]);
 });
 
-for (const rows of [[], [row(3)]]) {
+for (const [rows, reason] of [[[], /No Claude Code usage/], [[row(3)], /match the saved sync checkpoint/]]) {
   test("a legacy folder whose checkpoint only another computer's id holds stays unclaimed (" + rows.length + " rows)", async t => {
     const { posts, dir } = await machinesFixture(t, rows, { lastSyncAt: row(2).timestamp },
       { ["f".repeat(64)]: { end: row(2).timestamp, key: null } });
-    await assert.rejects(runSync({}), /match the saved sync checkpoint/);
+    await assert.rejects(runSync({}), reason);
     await assert.rejects(access(join(dir, "machine-owner")), { code: "ENOENT" });
     assert.equal(posts.length, 0);
   });

@@ -53,6 +53,7 @@ type IngestPayload = {
   cliVersion: string;
   schema: 1;
   os: "darwin" | "linux" | "win32";
+  trigger?: "auto" | "manual"; // whether auto upload or a person started this sync
   machineId: string;       // one-way SHA-256 hash, see below
   previousBatchId?: string | null; // receipt from the last accepted upload
   windowEndKey?: string;   // one-way hash for messages at the same instant
@@ -68,6 +69,10 @@ type IngestPayload = {
       outputTokens: number;
       cacheCreateTokens: number;
       cacheReadTokens: number;
+      // Tokens that are part of the counts above but have their own price.
+      cacheCreate1hTokens: number;  // cache writes kept for one hour
+      fast?: TokenCounts;           // fast mode
+      longPrompt?: TokenCounts;     // prompts over 100,000 tokens
       messageCount: number;
       sessionCount: number;
       hoursActive: number;
@@ -78,13 +83,13 @@ type IngestPayload = {
 };
 ```
 
-That is it: token totals, message and session counts, active hours, the per-model mix,
+`TokenCounts` holds the same five token counts. That is it: token totals, message and session counts, active hours, the per-model mix,
 and day-level activity. No content of any kind is in this object.
 
 ### What is never uploaded
 
 Verifiable from [`src/parse/jsonl.ts`](./src/parse/jsonl.ts) (the only code that reads
-your Claude files) and [`src/aggregate/payload.ts`](./src/aggregate/payload.ts):
+your Claude Code logs) and [`src/aggregate/payload.ts`](./src/aggregate/payload.ts):
 
 - **Prompts, responses, or message content.** The parser extracts usage and metadata
   from each line and discards the conversation text.
@@ -119,6 +124,14 @@ Your sync token (`cu_live_...`) is your credential. It is stored locally at
 `~/.claudeusage/config.json` with `0600` permissions and sent only as an
 `Authorization: Bearer` header to authenticate uploads.
 
+### Other requests and files
+
+- A sync that you start by hand asks `registry.npmjs.org` for the newest version of this
+  package, to tell you about an update. The request holds no usage and no account data.
+  Auto upload, `status` and `--dry-run` do not send it.
+- [Auto upload](#auto-upload) keeps a copy of this program and a small status file on
+  your computer. It uploads the same totals as a manual sync.
+
 See the full policy at [claudeusage.com/privacy](https://claudeusage.com/privacy).
 
 ---
@@ -139,6 +152,16 @@ The CLI checks each machine separately. Previously accepted time windows stay cl
 so updates do not backfill older subagent records into those windows.
 Records dated in the future, which a wrong computer clock can write, are skipped with
 a warning. They upload once their date has passed.
+While Claude Code is writing a response, usage after the start of that response waits for the
+next sync, for 10 minutes at most. Otherwise it could be missed.
+
+Versions before 0.5.0 did not report which tokens have their own price. The first sync with
+a newer version sends these counts once for the days whose logs are still on this computer,
+so the server can correct the estimated cost of most of these days. For each model and each
+quarter of an hour with such tokens it sends their counts, the date and the time of the first and
+the last message. The server uses them to find the right day and does not save them. Your token
+totals stay the same. Some days can keep their old cost, for example days that you uploaded before
+you renamed this computer.
 
 Uploading needs an active trial or plan on [claudeusage.com](https://claudeusage.com/billing).
 Without one the server refuses the upload and this computer stays linked. The first sync
@@ -153,12 +176,52 @@ npx claudeusage-sync --dry-run
 
 ---
 
+## Auto upload
+
+After a successful sync in a terminal, the CLI asks one time whether to upload by itself from
+now on. Enter means yes. You can change this at any time:
+
+```sh
+npx claudeusage-sync auto on
+npx claudeusage-sync auto off
+```
+
+New usage then uploads in the background when a Claude Code session ends, at most every
+6 hours. When the last good sync is about a day old, it also runs at the start of a session.
+It prints nothing, never opens a browser and does not make Claude Code wait.
+
+`auto on` writes these things:
+
+| Where | What |
+| ----- | ---- |
+| `~/.claude/settings.json` | Two [hooks](https://code.claude.com/docs/en/hooks), `SessionEnd` and `SessionStart`. Your other settings and hooks stay. |
+| `~/.claudeusage/app/` | A fixed copy of this program, about 8 MB. It never updates by itself. A manual sync with a newer version updates it. |
+| `~/.claudeusage/auto.json` | Your answer, the last automatic run and its result, and the time of the next one. |
+
+`auto off` removes the hooks and the copy, and remembers the answer "no". `unlink` and `logout`
+turn auto upload off too.
+
+When an upload is not possible:
+
+- **No active trial or plan:** auto upload pauses and checks again once a day. It continues by
+  itself when the plan is back.
+- **Sign-in rejected:** it stops until you run `npx claudeusage-sync` again.
+- **No internet:** it tries again after an hour, the next time a session ends.
+
+`npx claudeusage-sync status` shows the last result. Auto upload needs Claude Code 2.1.139 or
+newer. It does nothing when hooks are switched off in your settings (`disableAllHooks`) or by
+your organization, or when it finds no Node.js.
+
+---
+
 ## Commands
 
 ```sh
 claudeusage-sync              # (default) authenticate if needed, then sync new usage
 claudeusage-sync doctor       # show local Claude Code source coverage
-claudeusage-sync status       # show last sync time and masked token
+claudeusage-sync status       # show whether your usage is on the site, and what to do next
+claudeusage-sync auto on      # upload in the background after Claude Code sessions
+claudeusage-sync auto off     # stop that and remove its hooks
 claudeusage-sync unlink       # remove local config so the next sync starts fresh
 claudeusage-sync logout       # alias of unlink
 ```
@@ -167,8 +230,9 @@ claudeusage-sync logout       # alias of unlink
 | -------- | ----------- |
 | *(none)* | Read new usage since the last sync, then upload aggregates. Authenticates first if needed. |
 | `doctor` | Run the same parser as `sync` and print source coverage: JSONL files scanned, usable record count, first/last detailed-usage dates, the local sync watermark, and whether Claude's legacy `stats-cache.json` exists. |
-| `status` | Print the last sync time, masked token, API base, and config path. |
-| `unlink` | Delete `~/.claudeusage/config.json` so the next run re-authenticates from scratch. |
+| `status` | Show the account, the last upload, whether newer usage waits on this computer, auto upload and its last result, your plan, and what to do next. Works without internet and then says what it could not check. `--verbose` adds the masked token, the server and the file paths. |
+| `auto on`, `auto off` | Turn [auto upload](#auto-upload) on or off. |
+| `unlink` | Delete `~/.claudeusage/config.json` and turn auto upload off. The next run signs in again. |
 | `logout` | Alias of `unlink`. |
 
 ### Flags

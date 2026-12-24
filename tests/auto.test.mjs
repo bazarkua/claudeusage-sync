@@ -1,0 +1,255 @@
+import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
+import { promisify } from "node:util";
+
+import { installedVersion, removeApp } from "../dist/auto/app-copy.js";
+import { isDue } from "../dist/auto/schedule.js";
+import { readConfig, writeConfig } from "../dist/auth/config.js";
+import { turnAutoOn } from "../dist/commands/auto.js";
+import { runUnlink } from "../dist/commands/unlink.js";
+
+const HOUR = 3_600_000;
+const CLI = new URL("../bin/cli.js", import.meta.url).pathname;
+const NOW = Date.parse("2026-12-23T12:00:00.000Z");
+const at = (hours, from = Date.now()) => new Date(from + hours * HOUR).toISOString();
+
+test("a background upload starts only when it is due", () => {
+  const due = (event, state) => isDue(state, event, NOW);
+  assert.deepEqual({
+    "never ran": [due("end", {}), due("start", {})],
+    "ran 5 hours ago": [due("end", { nextAt: at(1, NOW), lastGoodAt: at(-5, NOW) }), due("start", { nextAt: at(1, NOW), lastGoodAt: at(-5, NOW) })],
+    "ran 7 hours ago": [due("end", { nextAt: at(-1, NOW), lastGoodAt: at(-7, NOW) }), due("start", { nextAt: at(-1, NOW), lastGoodAt: at(-7, NOW) })],
+    "ran 21 hours ago": [due("end", { nextAt: at(-15, NOW), lastGoodAt: at(-21, NOW) }), due("start", { nextAt: at(-15, NOW), lastGoodAt: at(-21, NOW) })],
+    "needs a sign-in": [due("end", { nextAt: at(-9, NOW), paused: "sign-in" }), due("start", { paused: "sign-in" })],
+    "the clock was a year ahead": [due("end", { nextAt: at(9_000, NOW), lastGoodAt: at(8_994, NOW) }), due("start", { nextAt: at(9_000, NOW), lastGoodAt: at(8_994, NOW) })],
+  }, {
+    "never ran": [true, true],
+    "ran 5 hours ago": [false, false],
+    "ran 7 hours ago": [true, false],
+    "ran 21 hours ago": [true, true],
+    "needs a sign-in": [false, false],
+    "the clock was a year ahead": [true, true],
+  });
+});
+
+// A linked computer with one new record and auto upload on. The server answers coverage and
+// uploads with the given functions and keeps what it was asked.
+async function linkedComputer(t, { coverage, ingest } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "auto-home-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const claude = join(root, "claude");
+  process.env.CLAUDEUSAGE_CONFIG_DIR = root;
+  process.env.CLAUDE_CONFIG_DIR = claude;
+  await mkdir(join(claude, "projects", "demo"), { recursive: true });
+  const usage = (id, hours) => JSON.stringify({ timestamp: at(hours), messageId: id, model: "claude-sonnet-4-6", usage: { input_tokens: 3 } });
+  await writeFile(join(claude, "projects", "demo", "a.jsonl"), usage("one", -1));
+  const requests = [];
+  const uploads = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    requests.push(request.url.split("?")[0]);
+    if (request.method === "POST") uploads.push(JSON.parse(body));
+    const answer = request.method === "POST" ? ingest : coverage;
+    const [status, reply, headers] = await (answer?.() ?? [200, request.method === "POST"
+      ? { accepted: true, messageCount: 1, newRecords: 1, updatedAt: at(0), userId: "test" }
+      : { accountWindowEnd: null, hasData: false, machineWindowEnd: null, plan: { allowed: true, trial: false, until: null } }]);
+    response.writeHead(status, headers);
+    response.end(JSON.stringify(reply));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const apiBase = `http://127.0.0.1:${server.address().port}`;
+  await writeConfig({ apiBase, token: `cu_live_${randomBytes(24).toString("hex")}`, username: "member" });
+  await turnAutoOn();
+  const files = { config: join(root, ".claudeusage", "config.json"), lock: join(root, ".claudeusage", "auto.lock"),
+    settings: join(claude, "settings.json"), state: join(root, ".claudeusage", "auto.json") };
+  const readState = async () => JSON.parse(await readFile(files.state, "utf8"));
+  return { apiBase, claude, files, readState, requests, server, uploads, usage };
+}
+
+// Runs the hook as Claude Code does: the command from the settings file, in a project folder. The
+// project's environment names another server, which must never get the token, and its PATH has no
+// Node, as in a session that the desktop app started.
+async function endSession({ claude, files }, nodeFolder = dirname(process.execPath)) {
+  const { hooks } = JSON.parse(await readFile(files.settings, "utf8"));
+  const [{ args, command }] = hooks.SessionEnd[0].hooks;
+  // An empty home folder: a bug here must not reach the real sign-in of whoever runs this test.
+  const home = join(claude, "home");
+  await mkdir(home, { recursive: true });
+  const env = { ...process.env, CLAUDEUSAGE_API: "http://127.0.0.1:9", HOME: home, USERPROFILE: home };
+  if (process.platform !== "win32") env.PATH = "/nowhere";
+  delete env.CLAUDEUSAGE_CONFIG_DIR;
+  const hook = spawnSync(command, args.map((arg) => arg === dirname(process.execPath) ? nodeFolder : arg), { cwd: claude, encoding: "utf8", env });
+  assert.deepEqual([hook.status, hook.stdout, hook.stderr], [0, "", ""]);
+}
+
+async function finished({ files, readState }) {
+  for (let tries = 0; tries < 200; tries += 1) {
+    await wait(50);
+    const { lastRun } = await readState();
+    if (lastRun && lastRun.result !== "unfinished" && !(await exists(files.lock))) return readState();
+  }
+  throw new Error("The background run did not finish.");
+}
+
+const exists = (path) => access(path).then(() => true, () => false);
+
+test("the end of a session uploads new usage without a word, and the next one waits", async (t) => {
+  const computer = await linkedComputer(t);
+  await endSession(computer);
+  const { lastRun, nextAt, paused } = await finished(computer);
+  assert.deepEqual([lastRun.result, paused], ["uploaded", undefined]);
+  assert.ok(Math.abs(Date.parse(nextAt) - Date.now() - 6 * HOUR) < 60_000);
+  assert.deepEqual(computer.uploads.map((upload) => upload.trigger), ["auto"]);
+  const asked = computer.requests.length;
+  await endSession(computer);
+  await wait(500);
+  assert.equal(computer.requests.length, asked);
+});
+
+test("a hook without Node or without our files does not fail", { skip: process.platform === "win32" }, async (t) => {
+  const computer = await linkedComputer(t);
+  await endSession(computer, "/nowhere");
+  await rm(join(dirname(computer.files.state), "app"), { recursive: true });
+  await endSession(computer);
+  await wait(500);
+  assert.deepEqual(computer.requests, []);
+});
+
+test("a broken status file costs one early upload, not one at every session end", async (t) => {
+  const computer = await linkedComputer(t);
+  await writeFile(computer.files.state, '{"answer":"y');
+  await endSession(computer);
+  for (let tries = 0; tries < 200 && !computer.uploads.length; tries += 1) await wait(50);
+  await wait(500);
+  const { answer, nextAt } = await computer.readState();
+  assert.equal(answer, "yes");
+  assert.ok(Math.abs(Date.parse(nextAt) - Date.now() - 6 * HOUR) < 60_000);
+});
+
+const noPlan = { hasData: true, accountWindowEnd: null, machineWindowEnd: null, plan: { allowed: false, trial: false, until: null } };
+for (const [name, answers, result, paused, hours, uploads] of [
+  ["rejected token", { coverage: () => [401, {}] }, "sign-in", "sign-in", 0, 0],
+  ["no plan", { coverage: () => [200, noPlan] }, "plan", "plan", 24, 0],
+  ["no plan, on a server that says it only to the upload", { coverage: () => [200, { ...noPlan, hasData: false, plan: undefined }],
+    ingest: () => [403, { error: "billing_required", detail: "Open billing." }] }, "plan", "plan", 24, 1],
+  ["too many requests", { coverage: () => [429, {}, { "retry-after": "7200" }] }, "busy", undefined, 2, 0],
+  ["server error", { ingest: () => [500, {}] }, "failed", undefined, 6, 1],
+]) {
+  test(`a background run that cannot upload stops in silence: ${name}`, async (t) => {
+    const computer = await linkedComputer(t, answers);
+    await endSession(computer);
+    const state = await finished(computer);
+    assert.deepEqual([state.lastRun.result, state.paused], [result, paused]);
+    assert.ok(Math.abs(Date.parse(state.nextAt) - Date.now() - hours * HOUR) < 60_000);
+    assert.equal(computer.uploads.length, uploads);
+    // A sign-in would start here, and open the browser.
+    assert.equal(computer.requests.includes("/api/cli/auth/start"), false);
+  });
+}
+
+test("no internet is tried again after an hour, and nothing new does not hide a missing plan", async (t) => {
+  const window = { hasData: true, accountWindowEnd: at(0), machineWindowEnd: at(0) };
+  const computer = await linkedComputer(t, { coverage: () => [200, window] });
+  await writeFile(computer.files.state, JSON.stringify({ ...await computer.readState(), paused: "plan" }));
+  await endSession(computer);
+  const quiet = await finished(computer);
+  assert.deepEqual([quiet.lastRun.result, quiet.paused], ["nothing-new", "plan"]);
+
+  computer.server.closeAllConnections();
+  await new Promise((resolve) => computer.server.close(resolve));
+  await writeFile(computer.files.state, JSON.stringify({ answer: "yes", claudeDir: computer.claude }));
+  await endSession(computer);
+  const offline = await finished(computer);
+  assert.equal(offline.lastRun.result, "offline");
+  assert.ok(Math.abs(Date.parse(offline.nextAt) - Date.now() - HOUR) < 60_000);
+});
+
+test("unlink during a background run is final", async (t) => {
+  let answer;
+  const asked = new Promise((resolve) => { answer = resolve; });
+  let release;
+  const computer = await linkedComputer(t, { ingest: () => { answer(); return new Promise((resolve) => { release = resolve; }); } });
+  t.mock.method(console, "log", () => {});
+  await endSession(computer);
+  await asked;
+  await runUnlink();
+  release([200, { accepted: true, messageCount: 1, newRecords: 1, updatedAt: at(0), userId: "test" }]);
+  await wait(1_000);
+  assert.deepEqual(await Promise.all([computer.files.config, computer.files.state].map(exists)), [false, false]);
+  assert.deepEqual(JSON.parse(await readFile(computer.files.settings, "utf8")), {});
+});
+
+test("the saved sign-in is never half written, and a broken one is not taken for a missing one", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  process.env.CLAUDEUSAGE_CONFIG_DIR = root;
+  assert.equal(await readConfig(), null);
+  const config = { apiBase: "https://claudeusage.com", token: `cu_live_${"0".repeat(48)}`, username: "member".repeat(500) };
+  await writeConfig(config);
+  let writing = true;
+  const writer = (async () => { for (let i = 0; i < 200; i += 1) await writeConfig(config); writing = false; })();
+  while (writing) assert.equal((await readConfig()).apiBase, "https://www.claudeusage.com");
+  await writer;
+  const file = join(root, ".claudeusage", "config.json");
+  if (process.platform !== "win32") assert.equal((await stat(file)).mode & 0o777, 0o600);
+  await writeFile(file, '{"apiBase"');
+  await assert.rejects(readConfig(), /unlink/);
+});
+
+test("status tells an upload apart from the newest message and sees what still waits", async (t) => {
+  const computer = await linkedComputer(t);
+  const status = async () => (await promisify(execFile)(process.execPath, [CLI, "status"])).stdout;
+  assert.match(await status(), /Last upload +never\nOn this computer +newer usage waits/);
+  const config = await readConfig();
+  await writeConfig({ ...config, lastSyncAt: at(-1), lastUploadAt: at(-0.1) });
+  // The second line belongs to the uploaded message, only its time is later.
+  await writeFile(join(computer.claude, "projects", "demo", "a.jsonl"), `${computer.usage("one", -1.01)}\n${computer.usage("one", -0.9)}`);
+  assert.match(await status(), /Last upload +6 minutes ago .*\nOn this computer +no newer usage\nAuto upload +on, .*\n.*\nPlan +active\n\nNothing to do/);
+  const newLog = join(computer.claude, "projects", "demo", "b.jsonl");
+  await writeFile(newLog, computer.usage("failed", -0.5).replace('"input_tokens":3', '"input_tokens":0'));
+  assert.match(await status(), /On this computer +no newer usage\n/);
+  await writeFile(newLog, computer.usage("two", 0));
+  assert.match(await status(), /only usage from the last 10 minutes waits for the next upload\n[^]*\nNothing to do/);
+  await writeFile(newLog, computer.usage("two", -0.5));
+  await rm(computer.files.settings);
+  computer.server.closeAllConnections();
+  await new Promise((resolve) => computer.server.close(resolve));
+  const offline = await status();
+  assert.match(offline, /newer usage waits for upload\nAuto upload +off\nPlan +could not check \(no connection to the site\)\n\nRun npx claudeusage-sync\. /);
+  assert.doesNotMatch(offline, /cu_live_/);
+});
+
+test("a sync does not turn auto upload on again after a no", async (t) => {
+  const computer = await linkedComputer(t);
+  // `auto off` could not take the hooks out of a broken settings file. Later the member repaired it.
+  await removeApp();
+  await writeFile(computer.files.state, JSON.stringify({ answer: "no" }));
+  process.env.CLAUDEUSAGE_API = computer.apiBase;
+  t.after(() => { delete process.env.CLAUDEUSAGE_API; });
+  await promisify(execFile)(process.execPath, [CLI]);
+  assert.equal(computer.uploads.length, 1);
+  assert.equal(installedVersion(), undefined);
+  assert.equal((await computer.readState()).answer, "no");
+});
+
+test("a sync without a terminal asks nothing and changes no settings", async (t) => {
+  const computer = await linkedComputer(t);
+  await rm(computer.files.settings);
+  await rm(computer.files.state);
+  process.env.CLAUDEUSAGE_API = computer.apiBase;
+  t.after(() => { delete process.env.CLAUDEUSAGE_API; });
+  const { stdout } = await promisify(execFile)(process.execPath, [CLI]);
+  assert.match(stdout, /synced 1 day-buckets/);
+  assert.doesNotMatch(stdout, /auto upload/i);
+  assert.equal(await exists(computer.files.settings), false);
+  assert.deepEqual(computer.uploads.map((upload) => upload.trigger), ["manual"]);
+});

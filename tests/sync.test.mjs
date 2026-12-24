@@ -17,7 +17,10 @@ function record(messageId, minute, outputTokens) {
     inputTokens: 10,
     outputTokens,
     cacheCreateTokens: 4,
+    cacheCreate1hTokens: 4,
     cacheReadTokens: 50,
+    fast: false,
+    longPrompt: false,
     sessionId: "session",
     requestId: "request",
   };
@@ -33,6 +36,7 @@ test("a streaming continuation adds only the growth since the last upload", () =
   assert.equal(model.outputTokens, 111);
   assert.equal(model.inputTokens, 10);
   assert.equal(model.cacheCreateTokens, 4);
+  assert.equal(model.cacheCreate1hTokens, 4);
   assert.equal(model.cacheReadTokens, 50);
   assert.equal(model.messageCount, 1);
   assert.equal(bucket.sessionCount, 0);

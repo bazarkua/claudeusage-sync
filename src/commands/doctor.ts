@@ -2,7 +2,7 @@ import chalk from "chalk";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
-import { readConfig } from "../auth/config.js";
+import { ConfigUnreadable, readConfig } from "../auth/config.js";
 import { dedupe } from "../parse/dedupe.js";
 import type { RawRecord } from "../parse/jsonl.js";
 import { streamAllRecords } from "../parse/jsonl.js";
@@ -70,7 +70,7 @@ export async function runDoctor(): Promise<void> {
   const rootDir = resolveClaudeDir();
   const [{ fileCount, records }, config, legacy] = await Promise.all([
     readRecords(rootDir),
-    readConfig(),
+    readConfig().catch((error: ConfigUnreadable) => error),
     readLegacyStatsCache(rootDir),
   ]);
   const deduped = dedupe(records);
@@ -87,7 +87,10 @@ export async function runDoctor(): Promise<void> {
   console.log("last detailed usage: ", formatIso(lastRecord?.timestamp));
   console.log("");
 
-  if (config) {
+  if (config instanceof ConfigUnreadable) {
+    console.log(chalk.bold("local sync config"));
+    console.log(chalk.yellow(config.message));
+  } else if (config) {
     console.log(chalk.bold("local sync config"));
     console.log("api base:            ", config.apiBase);
     console.log("last synced at:      ", config.lastSyncAt ?? "never");

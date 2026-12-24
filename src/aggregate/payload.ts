@@ -3,6 +3,7 @@ import { detectOs } from "../auth/machine.js";
 import { recordWatermarkKey } from "../parse/dedupe.js";
 import { computeHoursActive, groupByLocalDay } from "../parse/hours.js";
 import type { RawRecord } from "../parse/jsonl.js";
+import { priceDetail, type PriceDetail } from "./price-detail.js";
 
 export type IngestPayload = {
   cliVersion: string;
@@ -11,7 +12,7 @@ export type IngestPayload = {
     hoursActive: number;
     perModel: Record<
       string,
-      {
+      PriceDetail & {
         cacheCreateTokens: number;
         cacheReadTokens: number;
         firstMessageAt: string;
@@ -29,6 +30,7 @@ export type IngestPayload = {
   os: "darwin" | "linux" | "win32";
   schema: 1;
   sessionCount: number;
+  trigger?: "auto" | "manual";
   windowEnd: string;
   windowEndKey?: string;
   previousBatchId?: string | null;
@@ -36,7 +38,7 @@ export type IngestPayload = {
 };
 
 type MutableModelBucket =
-  IngestPayload["dailyBuckets"][number]["perModel"][string] & {
+  Omit<IngestPayload["dailyBuckets"][number]["perModel"][string], keyof PriceDetail> & {
     records: RawRecord[];
     sessions: Set<string>;
   };
@@ -126,6 +128,7 @@ export function buildPayload(
 
       for (const [modelId, model] of Object.entries(perModel)) {
         finalPerModel[modelId] = {
+          ...priceDetail(model.records),
           cacheCreateTokens: model.cacheCreateTokens,
           cacheReadTokens: model.cacheReadTokens,
           firstMessageAt: model.firstMessageAt,

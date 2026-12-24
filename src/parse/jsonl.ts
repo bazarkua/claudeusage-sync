@@ -2,19 +2,32 @@ import { publicModelId } from "./model-id.js";
 import { createReadStream } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+
+const READ_BYTES = 1024 * 1024;
+// Claude Code gives this model name to the message it writes when a request
+// failed. No model answered and it has no tokens, so it is not usage.
+export const FAILED_REQUEST_MODEL = "<synthetic>";
+// Claude Haiku 5.5 costs more when a request's whole prompt is longer than this:
+// https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing
+const LONG_PROMPT_TOKENS = 100_000;
 
 export type RawRecord = {
   continuation?: boolean;
+  // The part of cacheCreateTokens that was written for one hour, not for five minutes.
+  cacheCreate1hTokens: number;
   cacheCreateTokens: number;
   cacheReadTokens: number;
+  fast: boolean;
   inputTokens: number;
+  longPrompt: boolean;
   messageId: string;
   model: string;
   outputTokens: number;
   requestId: string;
   sessionId: string;
   stopReason: string | null;
+  // Set for a line from a subagent's own file.
+  subagentFile?: true;
   timestamp: string;
 };
 
@@ -83,12 +96,20 @@ function extract(parsed: unknown): RawRecord | null {
     return null;
   }
 
+  const inputTokens = nonNegativeInt(usage.input_tokens);
+  const cacheCreateTokens = nonNegativeInt(usage.cache_creation_input_tokens);
+  const cacheReadTokens = nonNegativeInt(usage.cache_read_input_tokens);
+  const cacheCreation = isObject(usage.cache_creation) ? usage.cache_creation : {};
+
   return {
-    cacheCreateTokens: nonNegativeInt(usage.cache_creation_input_tokens),
-    cacheReadTokens: nonNegativeInt(usage.cache_read_input_tokens),
-    inputTokens: nonNegativeInt(usage.input_tokens),
+    cacheCreate1hTokens: Math.min(nonNegativeInt(cacheCreation.ephemeral_1h_input_tokens), cacheCreateTokens),
+    cacheCreateTokens,
+    cacheReadTokens,
+    fast: usage.speed === "fast",
+    inputTokens,
+    longPrompt: inputTokens + cacheCreateTokens + cacheReadTokens > LONG_PROMPT_TOKENS,
     messageId,
-    model: publicModelId(model),
+    model: model === FAILED_REQUEST_MODEL ? model : publicModelId(model),
     outputTokens: nonNegativeInt(usage.output_tokens),
     requestId,
     sessionId,
@@ -97,24 +118,62 @@ function extract(parsed: unknown): RawRecord | null {
   };
 }
 
-async function* streamFile(filePath: string): AsyncGenerator<RawRecord> {
-  const stream = createReadStream(filePath, { encoding: "utf8" });
-  const rl = createInterface({ crlfDelay: Infinity, input: stream });
+// The lines of one transcript that contain one of these texts. Most of a transcript
+// is chat text and tool output, so the others are dropped before they are parsed. A
+// quote inside chat text is written as \", so text about "usage" does not match the
+// key "usage". latin1 turns every byte into one character, so a letter that takes
+// several bytes can end in the next block; the caller decodes the lines it needs.
+// Time: O(B) for B bytes, about 7 GB on a busy computer. Every byte is read once.
+// Memory: one block plus the longest line.
+async function* linesWith(texts: string[], filePath: string): AsyncGenerator<string> {
+  const isNeeded = (line: string) => texts.some(text => line.includes(text));
+  let unfinished = "";
+  const blocks: AsyncIterable<string> = createReadStream(filePath, { encoding: "latin1", highWaterMark: READ_BYTES });
+  for await (const block of blocks) {
+    const lines = block.split("\n");
+    lines[0] = unfinished + lines[0];
+    unfinished = lines.pop() ?? "";
+    yield* lines.filter(isNeeded);
+  }
+  // The last line has no line break when Claude Code is still writing it.
+  if (isNeeded(unfinished)) yield unfinished;
+}
 
-  for await (const line of rl) {
-    if (!line.trim()) {
-      continue;
-    }
+function parseLine(line: string): unknown {
+  try {
+    return JSON.parse(Buffer.from(line, "latin1").toString("utf8"));
+  } catch {
+    // A line that is still being written, or that a crash cut off.
+    return null;
+  }
+}
 
-    try {
-      const record = extract(JSON.parse(line));
+const USAGE = '"usage"';
+const USER_LINE = '"type":"user"';
 
-      if (record) {
-        yield record;
-      }
-    } catch {
-      continue;
-    }
+// The usage records of one transcript. Claude Code writes a prompt or a tool result
+// at once, but the response only when it is complete, with an earlier time in it.
+// So when the file ends with a request, onOpenRequest gets the time of that request:
+// a response with any later time can still be added. When we can't tell, because
+// the file has responses but no requests that we recognize, it gets -Infinity.
+export async function* streamFile(filePath: string, onOpenRequest?: (time: number) => void): AsyncGenerator<RawRecord> {
+  let openRequest: string | undefined;
+  let foundRecord = false;
+  let foundRequest = false;
+  for await (const line of linesWith(onOpenRequest ? [USAGE, USER_LINE] : [USAGE], filePath)) {
+    const record = line.includes(USAGE) ? extract(parseLine(line)) : null;
+    if (record) yield record;
+    const isRequest = !record && line.includes(USER_LINE);
+    foundRecord ||= record !== null;
+    foundRequest ||= isRequest;
+    // A response without a stop reason is not complete either.
+    if (record?.stopReason) openRequest = undefined;
+    else if (record || isRequest) openRequest ??= line;
+  }
+  if (openRequest || (foundRecord && !foundRequest)) {
+    const request = openRequest && parseLine(openRequest);
+    const time = isObject(request) ? validIso(stringField(request.timestamp)) : null;
+    onOpenRequest?.(time ? Date.parse(time) : -Infinity);
   }
 }
 
@@ -130,7 +189,7 @@ async function* subagentFiles(directory: string): AsyncGenerator<string> {
   }
 }
 
-async function* transcriptFiles(rootDir: string): AsyncGenerator<string> {
+export async function* transcriptFiles(rootDir: string): AsyncGenerator<string> {
   if (!(await lstat(rootDir).catch(() => null))?.isDirectory()) return;
   const projects = await readdir(rootDir, { withFileTypes: true }).catch(() => []);
   for (const project of projects) {
@@ -152,10 +211,7 @@ async function* transcriptFiles(rootDir: string): AsyncGenerator<string> {
   }
 }
 
-export async function* streamAllRecords(
-  rootDir: string,
-  onFile?: () => void,
-): AsyncGenerator<RawRecord> {
+export async function* streamAllRecords(rootDir: string, onFile?: () => void): AsyncGenerator<RawRecord> {
   for await (const path of transcriptFiles(rootDir)) {
     onFile?.();
     yield* streamFile(path);

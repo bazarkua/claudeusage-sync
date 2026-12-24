@@ -49,6 +49,8 @@ function platformIdentity(): string | undefined {
   } else if (process.platform === "win32") {
     id = execFileSync("reg.exe", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"], {
       encoding: "utf8",
+      // A background upload has no window. Without this, Windows opens one for reg.exe.
+      windowsHide: true,
     }).match(/MachineGuid\s+REG_SZ\s+(\S+)/)?.[1];
   } else {
     for (const file of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {

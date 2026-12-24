@@ -1,0 +1,113 @@
+import chalk from "chalk";
+import { createInterface } from "node:readline/promises";
+import { setTimeout as wait } from "node:timers/promises";
+
+import { installedVersion } from "../auto/app-copy.js";
+import { appFolder, checkSettings, claudeDir, hasHooks, hooksSwitchedOffIn, settingsFile } from "../auto/claude-settings.js";
+import { RUN_GAP_MS } from "../auto/schedule.js";
+import { readAutoState, writeAutoState } from "../auto/state.js";
+import { isNewer, newestVersion } from "../new-version.js";
+import { readPackageInfo } from "../package.js";
+import { pausedLine, turnAutoOn } from "./auto.js";
+import { runSync, type SyncOptions, type SyncResult } from "./sync.js";
+
+const { version } = readPackageInfo(import.meta.url);
+
+// A sync that a person starts by hand: the sync itself, and around it the few lines that keep
+// auto upload working. A preview stays offline, and a run with --token has nobody to talk to.
+export async function runManualSync(options: SyncOptions): Promise<void> {
+  if (options.dryRun || options.token !== undefined) {
+    await runSync(options);
+    return;
+  }
+  // Asked now and shown at the end, so the answer arrives while the logs are read.
+  const newest = newestVersion();
+  const { paused } = await readAutoState();
+  if (paused) console.log(chalk.yellow(pausedLine(paused)));
+  try {
+    const result = await runSync(options);
+    if (!result) return;
+    if (!result.uploaded && result.plan?.allowed === false) {
+      console.log(chalk.yellow("Your plan does not allow syncing now. Open https://www.claudeusage.com/billing."));
+    }
+    // The upload is done. A problem with auto upload must not look like a failed sync.
+    await keepAutoUploadGoing(result).catch((error: unknown) => {
+      console.log(chalk.yellow(error instanceof Error ? error.message : String(error)));
+    });
+  } finally {
+    const available = await newest;
+    if (available && isNewer(available, version)) {
+      console.log(chalk.yellow(`Version ${available} is available, you use ${version}. Run npx claudeusage-sync@latest`));
+    }
+  }
+}
+
+async function keepAutoUploadGoing({ uploaded, plan }: SyncResult): Promise<void> {
+  // `auto off` can leave the hooks in a settings file that it could not change. They stay without
+  // effect: only the member can turn auto upload on again.
+  if ((await readAutoState()).answer === "no") return;
+  if (await hasHooks(claudeDir()).catch(() => false)) {
+    const installed = installedVersion();
+    if (!installed || isNewer(version, installed)) {
+      await turnAutoOn();
+      console.log(chalk.gray(`auto upload now runs version ${version}.`));
+    }
+  } else if (plan?.allowed === false || !(await shouldAsk()) || !(await askOnce())) {
+    return;
+  }
+  const state = await readAutoState();
+  const now = Date.now();
+  await writeAutoState({
+    ...state,
+    answer: "yes",
+    lastGoodAt: new Date(now).toISOString(),
+    nextAt: new Date(now + RUN_GAP_MS).toISOString(),
+    // "Nothing new" alone does not prove that the plan is back.
+    paused: state.paused === "plan" && !uploaded && !plan?.allowed ? "plan" : undefined,
+  });
+}
+
+// Only a person at a terminal who never answered, and only when a yes can work.
+async function shouldAsk(): Promise<boolean> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
+  if ((await readAutoState()).answer || await hooksSwitchedOffIn(claudeDir())) return false;
+  return checkSettings(claudeDir()).then(() => true, () => false);
+}
+
+// Throws away the keys that were pressed before the question was on the screen. The terminal keeps
+// them, so an early Enter would answer yes to a text that nobody has read.
+async function dropEarlyKeys(): Promise<void> {
+  process.stdin.setRawMode(true).resume();
+  await wait(50);
+  process.stdin.pause().setRawMode(false);
+}
+
+async function askOnce(): Promise<boolean> {
+  console.log(chalk.bold("\nKeep your profile up to date by itself?"));
+  console.log("Claude Code deletes the logs of terminal sessions after 30 days by default. Usage that is on");
+  console.log("your profile by then stays there.");
+  console.log("Yes uploads new totals in the background when a session ends, at most every 6 hours.");
+  console.log(`It adds two small hooks to ${settingsFile(claudeDir())}`);
+  console.log(`and a copy of this program to ${appFolder()}.`);
+  console.log(chalk.gray("Turn it off at any time: npx claudeusage-sync auto off"));
+  await dropEarlyKeys();
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    let answer: string;
+    do {
+      answer = (await terminal.question("Turn on auto upload? [Y/n] ")).trim().toLowerCase();
+    } while (!["", "y", "yes", "n", "no"].includes(answer));
+    if (answer.startsWith("n")) {
+      await writeAutoState({ answer: "no" });
+      console.log(chalk.gray("OK. If you change your mind: npx claudeusage-sync auto on"));
+      return false;
+    }
+  } finally {
+    terminal.close();
+  }
+  // Saved first, so the question does not come back when turning it on fails.
+  await writeAutoState({ answer: "yes" });
+  await turnAutoOn();
+  console.log(chalk.green("auto upload is on."), chalk.gray("Check it: npx claudeusage-sync status"));
+  return true;
+}

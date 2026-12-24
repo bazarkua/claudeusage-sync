@@ -1,6 +1,12 @@
 import { z } from "zod";
 
 import type { IngestPayload } from "../aggregate/payload.js";
+import type { DetailPiece } from "../aggregate/price-detail.js";
+
+// Without a limit, a connection that never answers would keep a background run alive for minutes.
+// The server works on one upload for up to 300 seconds, so the upload gets that long.
+export const ANSWER_LIMIT_MS = 30_000;
+const UPLOAD_LIMIT_MS = 300_000;
 
 const ingestResponseSchema = z.object({
   accepted: z.boolean(),
@@ -21,6 +27,12 @@ const coverageResponseSchema = z.object({
   machineWindowEnd: z.string().nullable(),
   machineBatchId: z.string().nullish(),
   machineWindowKey: z.string().nullish(),
+  // Whether the account may add new usage, and the day the trial or a canceled plan ends. Servers
+  // from before version 0.5.0 of this package do not send it.
+  plan: z.object({ allowed: z.boolean(), trial: z.boolean(), until: z.string().nullable() }).optional(),
+  // Uploads that came without price detail, from versions before 0.5.0. Versions
+  // before 0.4.3 also left out the files of subagents. Older servers don't send this.
+  uploadsWithoutDetail: z.array(z.object({ end: z.string(), start: z.string(), subagents: z.boolean() })).optional(),
 });
 
 export type Coverage = z.infer<typeof coverageResponseSchema> & {
@@ -32,6 +44,14 @@ export class NeedsReauth extends Error {
   constructor() {
     super("needs_reauth");
     this.name = "NeedsReauth";
+  }
+}
+
+// The message is the server's own sentence for the member.
+export class PlanRequired extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PlanRequired";
   }
 }
 
@@ -51,6 +71,12 @@ export class IngestConflict extends Error {
     super(code);
     this.name = "IngestConflict";
   }
+}
+
+// Whether the server could not be reached: no internet, or no answer in time.
+export function isOffline(error: unknown): boolean {
+  return error instanceof Error &&
+    (error.name === "TimeoutError" || (error instanceof TypeError && /^(fetch failed|terminated)$/.test(error.message)));
 }
 
 function parseBody(text: string): { error?: unknown; detail?: unknown } {
@@ -73,6 +99,7 @@ export async function postIngest(
       "content-type": "application/json",
     },
     method: "POST",
+    signal: AbortSignal.timeout(UPLOAD_LIMIT_MS),
   });
 
   if (response.status === 401) {
@@ -105,12 +132,31 @@ export async function postIngest(
     // Without a plan the server sends one sentence for the user to read.
     if (response.status === 403) {
       const { error, detail } = parseBody(text);
-      if (error === "billing_required" && typeof detail === "string") throw new Error(detail);
+      if (error === "billing_required" && typeof detail === "string") throw new PlanRequired(detail);
     }
     throw new Error(`ingest failed: ${response.status} ${text}`);
   }
 
   return ingestResponseSchema.parse(await response.json());
+}
+
+const detailResponseSchema = z.object({ correctedDays: z.number() });
+
+// Sends the price detail of usage that was uploaded without it. Returns how many
+// days got a corrected cost.
+export async function postMissingDetail(
+  apiBase: string,
+  token: string,
+  payload: { machineId: string; pieces: DetailPiece[]; windowEnd: string },
+): Promise<number> {
+  const response = await fetch(`${apiBase}/api/ingest/detail`, {
+    body: JSON.stringify(payload),
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    method: "POST",
+    signal: AbortSignal.timeout(UPLOAD_LIMIT_MS),
+  });
+  if (!response.ok) throw new Error(`price detail failed: ${response.status}`);
+  return detailResponseSchema.parse(await response.json()).correctedDays;
 }
 
 // Read-only probe of what the server already has for this account/machine, used to
@@ -121,12 +167,14 @@ export async function getCoverage(
   apiBase: string,
   token: string,
   machineId: string,
+  limitMs = ANSWER_LIMIT_MS,
 ): Promise<Coverage> {
   const response = await fetch(
-    `${apiBase}/api/coverage?machineId=${encodeURIComponent(machineId)}`,
+    `${apiBase}/api/coverage?machineId=${encodeURIComponent(machineId)}&detail`,
     {
       headers: { authorization: `Bearer ${token}` },
       method: "GET",
+      signal: AbortSignal.timeout(limitMs),
     },
   );
 
@@ -140,9 +188,9 @@ export async function getCoverage(
   }
 
   if (!response.ok) {
-    throw new Error(
-      `coverage failed: ${response.status} ${await response.text().catch(() => "")}`,
-    );
+    const text = await response.text().catch(() => "");
+    // An error page from a proxy or a host is no help in a terminal.
+    throw new Error(`coverage failed: ${response.status}${text.trimStart().startsWith("<") ? "" : ` ${text}`}`);
   }
 
   return {

@@ -1,14 +1,15 @@
 import chalk from "chalk";
 import open from "open";
-import ora from "ora";
 import { z } from "zod";
 
+import { ANSWER_LIMIT_MS } from "../api/ingest-client.js";
 import { readPackageInfo } from "../package.js";
 import {
   computeHostnameHash,
   detectOs,
   getMachineId,
 } from "./machine.js";
+import { startSpinner } from "../spinner.js";
 
 const startResponseSchema = z.object({
   deviceCode: z.string(),
@@ -58,6 +59,7 @@ export async function runDeviceFlow(apiBase: string): Promise<DeviceIdentity> {
     }),
     headers: { "content-type": "application/json" },
     method: "POST",
+    signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
   });
 
   if (!startResponse.ok) {
@@ -84,7 +86,7 @@ export async function runDeviceFlow(apiBase: string): Promise<DeviceIdentity> {
 
   await open(start.verificationUriComplete).catch(() => undefined);
 
-  const spinner = ora("waiting for browser approval...").start();
+  const spinner = startSpinner("waiting for browser approval...");
   let intervalMs = Math.max(1000, start.interval * 1000);
   const expiresAt = Date.now() + start.expiresIn * 1000;
 
@@ -95,6 +97,7 @@ export async function runDeviceFlow(apiBase: string): Promise<DeviceIdentity> {
       body: JSON.stringify({ deviceCode: start.deviceCode }),
       headers: { "content-type": "application/json" },
       method: "POST",
+      signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
     });
     const parsed = pollResponseSchema.safeParse(
       await pollResponse.json().catch(() => ({})),

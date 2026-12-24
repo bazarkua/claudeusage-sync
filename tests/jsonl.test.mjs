@@ -65,6 +65,22 @@ test("sync and doctor scan parent and subagent transcripts and skip tool results
   assert.match(report, /after dedupe:\s+3\b/);
 });
 
+test("lines and letters that cross a block of the file are read whole", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "claudeusage-blocks-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "project"));
+  const line = (id, text) => JSON.stringify({ timestamp: "2026-09-27T00:00:00Z", text,
+    message: { id: "é-" + id, model: "claude-sonnet-5", usage: { output_tokens: 4 } } });
+  // A file is read in blocks of 1 MiB. The long texts take more than two of them,
+  // with two bytes per letter, and one of the two lines has a letter on each edge.
+  const long = "é".repeat(1_500_000);
+  await writeFile(join(root, "project", "session.jsonl"),
+    [line("a", long), line("b", "x" + long), line("no line break yet", "")].join("\n"));
+  const records = [];
+  for await (const record of streamAllRecords(root)) records.push(record.messageId);
+  assert.deepEqual(records, ["é-a", "é-b", "é-no line break yet"]);
+});
+
 test("discovery skips linked files and directories", { skip: process.platform === "win32" }, async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), "claudeusage-symlinks-"));
   t.after(() => rm(tmp, { recursive: true, force: true }));
