@@ -5,7 +5,7 @@ import { installApp, removeApp } from "../auto/app-copy.js";
 import {
   addHooks, appFolder, checkSettings, claudeDir, hooksSwitchedOffIn, removeHooks, settingsFile,
 } from "../auto/claude-settings.js";
-import { MIN_NODE_MAJOR, RUN_GAP_MS } from "../auto/schedule.js";
+import { MIN_NODE_MAJOR, runGap } from "../auto/schedule.js";
 import { readAutoState, writeAutoState } from "../auto/state.js";
 import { readConfig } from "../auth/config.js";
 
@@ -25,7 +25,7 @@ export async function turnAutoOn(): Promise<void> {
   const { lastUploadAt } = config;
   await writeAutoState({
     lastGoodAt: lastUploadAt,
-    nextAt: lastUploadAt && new Date(Date.parse(lastUploadAt) + RUN_GAP_MS).toISOString(),
+    nextAt: lastUploadAt && new Date(Date.parse(lastUploadAt) + runGap(0, new Date(lastUploadAt))).toISOString(),
     ...state,
     answer: "yes",
     claudeDir: dir,
@@ -55,8 +55,8 @@ export async function runAutoOn(): Promise<void> {
   const { paused } = await readAutoState();
   const switchedOff = await hooksSwitchedOffIn(claudeDir());
   console.log(chalk.green("auto upload is on."));
-  console.log("New usage uploads in the background when a Claude Code session ends, at most every 6 hours,");
-  console.log("and at most every hour while you have a live battle in the arena.");
+  console.log("New usage uploads in the background when a Claude Code session ends: the first time on a new day,");
+  console.log("then at most every 6 hours, or every hour while you have a live battle in the arena.");
   console.log(chalk.gray(`Added two hooks to ${settingsFile(claudeDir())} and a copy of this program to ${appFolder()}.`));
   console.log(chalk.gray("Check it: npx claudeusage-sync status. Turn it off: npx claudeusage-sync auto off"));
   if (switchedOff) console.log(chalk.yellow(hooksOffWarning(switchedOff)));

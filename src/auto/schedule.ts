@@ -6,9 +6,15 @@ export const MIN_NODE_MAJOR = 22;
 const HOUR_MS = 60 * 60_000;
 // A profile shows whole days, so a few uploads a day keep it up to date.
 export const RUN_GAP_MS = 6 * HOUR_MS;
-// In a live battle both players want to see the score, and the last evening must not get lost. Not
-// more often: the score is public and would show when somebody works.
-export const runGap = (liveBattles = 0): number => liveBattles > 0 ? HOUR_MS : RUN_GAP_MS;
+// The pause after a good upload. In a live battle both players want to see the score, and the last
+// evening must not get lost. Not more often than every hour: the score is public and would show when
+// somebody works. Only an upload tells the computer about a new battle, which always starts with a
+// new day of the member. So the first session end of a day may upload too.
+export function runGap(liveBattles = 0, now = new Date()): number {
+  if (liveBattles > 0) return HOUR_MS;
+  const nextDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  return Math.min(RUN_GAP_MS, nextDay.getTime() - now.getTime());
+}
 // A session start only catches up when nothing went well for about a day.
 const CATCH_UP_AFTER_MS = 20 * HOUR_MS;
 // The longest pause we ever save is a day. A longer one comes from a clock that was wrong.

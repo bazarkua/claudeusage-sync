@@ -10,12 +10,15 @@ import { setTimeout as wait } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import { installedVersion, removeApp } from "../dist/auto/app-copy.js";
-import { isDue } from "../dist/auto/schedule.js";
+import { isDue, runGap } from "../dist/auto/schedule.js";
 import { readConfig, writeConfig } from "../dist/auth/config.js";
 import { turnAutoOn } from "../dist/commands/auto.js";
 import { runUnlink } from "../dist/commands/unlink.js";
 
 const HOUR = 3_600_000;
+// A new day makes an upload due earlier. Here it is always about 11 o'clock, so that no test meets it.
+const ahead = 11 - new Date().getUTCHours();
+process.env.TZ = `Etc/GMT${ahead > 0 ? "-" : "+"}${Math.abs(ahead)}`;
 const CLI = new URL("../bin/cli.js", import.meta.url).pathname;
 const NOW = Date.parse("2026-12-23T12:00:00.000Z");
 const at = (hours, from = Date.now()) => new Date(from + hours * HOUR).toISOString();
@@ -37,6 +40,12 @@ test("a background upload starts only when it is due", () => {
     "needs a sign-in": [false, false],
     "the clock was a year ahead": [true, true],
   });
+});
+
+test("the next upload waits 6 hours, or until the next day, or an hour during a battle", () => {
+  const morning = new Date(2026, 11, 23, 10, 0);
+  const evening = new Date(2026, 11, 23, 21, 30);
+  assert.deepEqual([runGap(0, morning), runGap(0, evening), runGap(1, morning), runGap(1, evening)].map((ms) => ms / HOUR), [6, 2.5, 1, 1]);
 });
 
 // A linked computer with one new record and auto upload on. The server answers coverage and

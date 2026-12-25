@@ -97,8 +97,8 @@ async function askOnce(): Promise<boolean> {
   console.log(chalk.bold("\nKeep your profile up to date by itself?"));
   console.log("Claude Code deletes the logs of terminal sessions after 30 days by default. Usage that is on");
   console.log("your profile by then stays there.");
-  console.log("Yes uploads new totals in the background when a session ends, at most every 6 hours, and at most");
-  console.log("every hour while you have a live battle in the arena.");
+  console.log("Yes uploads new totals in the background when a session ends: the first time on a new day, then at");
+  console.log("most every 6 hours, or every hour while you have a live battle in the arena.");
   console.log(`It adds two small hooks to ${settingsFile(claudeDir())}`);
   console.log(`and a copy of this program to ${appFolder()}.`);
   console.log(chalk.gray("Turn it off at any time: npx claudeusage-sync auto off"));
