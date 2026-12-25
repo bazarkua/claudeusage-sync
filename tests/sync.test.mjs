@@ -6,8 +6,10 @@ import { test } from "node:test";
 import { buildPayload, latestWatermark } from "../dist/aggregate/payload.js";
 import { postIngest } from "../dist/api/ingest-client.js";
 import { getMachineId, pinMachineId } from "../dist/auth/machine.js";
-import { latestUploadTime, parseSince, pendingRecords, recordsAfterProbe, withoutFutureRecords } from "../dist/commands/sync.js";
+import { cursorAfterProbe, latestUploadTime, parseSince, splitRecords, withoutFutureRecords } from "../dist/commands/sync.js";
 import { computeHoursActive } from "../dist/parse/hours.js";
+
+const pendingRecords = (records, cursor) => splitRecords(records, cursor).selected;
 
 function record(messageId, minute, outputTokens) {
   return {
@@ -72,6 +74,23 @@ test("no record goes up that is later than the clock of the server", () => {
   assert.equal(latestUploadTime(50 * minute, NaN), 50 * minute);
 });
 
+test("the active hours of a day do not depend on the number of uploads", () => {
+  const other = { ...record("c", "10", 1), model: "claude-opus-4-8" };
+  const records = [record("a", "00", 1), record("b", "05", 1), other, record("d", "17", 1), record("e", "40", 1)];
+  const hours = (count) => {
+    const total = { day: 0, sonnet: 0 };
+    for (let from = 0; from < records.length; from += count) {
+      const { selected, sent } = splitRecords(records.slice(0, from + count), latestWatermark(records.slice(0, from)));
+      const [day] = buildPayload(selected, "test", "a".repeat(64), sent).dailyBuckets;
+      total.day += day.hoursActive;
+      total.sonnet += day.perModel["claude-sonnet-4-6"]?.hoursActive ?? 0;
+    }
+    return [total.day.toFixed(2), total.sonnet.toFixed(2)];
+  };
+  // 17 minutes are 0.28 hours. The 23 minutes after them are a break. Sonnet alone was used for 5 minutes in a row.
+  assert.deepEqual([hours(5), hours(2), hours(1)], [["0.28", "0.08"], ["0.28", "0.08"], ["0.28", "0.08"]]);
+});
+
 test("invalid --since calendar dates cannot roll into another month", () => {
   assert.throws(() => parseSince("2026-02-29"), /bad --since/);
   assert.equal(new Date(parseSince("2024-02-29")).getDate(), 29);
@@ -88,7 +107,7 @@ test("an empty sync never uploads counted history again on an account with data"
   const counted = record("first", "00", 10);
   const checkpoint = latestWatermark([counted]);
   const afterProbe = (local, coverage) =>
-    recordsAfterProbe([counted], local, coverage).map((row) => row.messageId);
+    pendingRecords([counted], cursorAfterProbe(local, coverage)).map((row) => row.messageId);
   // A new machine id (the hostname changed): the server has no window for it.
   assert.deepEqual(afterProbe(checkpoint, { hasData: true, machineWindowEnd: null }), []);
   // An older window, left by an earlier upload under another hostname.

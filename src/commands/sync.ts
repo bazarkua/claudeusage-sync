@@ -78,10 +78,13 @@ function coveredBy(cursor: Cursor | undefined, elsewhere: ReadonlySet<string>): 
     isElsewhere(record);
 }
 
+// Splits the usage in the logs into what still has to go up and the messages that were sent.
+//
 // A streaming request can produce multiple lines straddling the checkpoint.
 // Once an earlier line was counted, uploading the final cumulative counters
 // again would count the same input and message twice.
-export function pendingRecords(records: RawRecord[], cursor?: Cursor, elsewhere: ReadonlySet<string> = new Set()): RawRecord[] {
+export function splitRecords(records: RawRecord[], cursor?: Cursor, elsewhere: ReadonlySet<string> = new Set()):
+    { selected: RawRecord[]; sent: RawRecord[] } {
   const isCovered = coveredBy(cursor, elsewhere);
   const counted = new Map<string, RawRecord>();
   const daySessions = new Set<string>();
@@ -120,7 +123,7 @@ export function pendingRecords(records: RawRecord[], cursor?: Cursor, elsewhere:
         ? { ...record, sessionId: "" } : record);
     }
   }
-  return selected;
+  return { selected, sent: [...counted.values()] };
 }
 
 // The latest time a record may have and still be uploaded. When this computer's clock is fast, that is
@@ -167,27 +170,25 @@ function printNothingToUpload(held: boolean) {
     : "no new Claude Code usage records to sync."));
 }
 
-// What is left to upload once the server has said what it holds for this
+// Where the upload starts once the server has said what it holds for this
 // machine id. Ids followed the hostname before they were stored, so an older
 // or missing server window can be this same computer under an earlier id. On
 // an account with data the local checkpoint therefore never moves back: that
 // history is already counted, and the server adds whatever it receives.
-export function recordsAfterProbe(
-  records: RawRecord[],
+export function cursorAfterProbe(
   checkpoint: Cursor | undefined,
   coverage: Pick<Coverage, "hasData" | "machineWindowEnd">,
-  elsewhere?: ReadonlySet<string>,
-): RawRecord[] {
+): Cursor {
   const serverEnd = coverage.machineWindowEnd ? new Date(coverage.machineWindowEnd).toISOString() : undefined;
   if (checkpoint?.lastSyncAt && coverage.hasData &&
       !(serverEnd && Date.parse(serverEnd) > Date.parse(checkpoint.lastSyncAt))) {
-    return pendingRecords(records, checkpoint, elsewhere);
+    return checkpoint;
   }
-  return pendingRecords(records, { lastSyncAt: serverEnd }, elsewhere);
+  return { lastSyncAt: serverEnd };
 }
 
-function printDryRun(records: RawRecord[]) {
-  const payload = buildPayload(records, version, "preview");
+function printDryRun(records: RawRecord[], sent: RawRecord[]) {
+  const payload = buildPayload(records, version, "preview", sent);
   const totals = { input: 0, output: 0, cacheCreate: 0, cacheRead: 0, messages: 0 };
 
   console.log(chalk.bold("\ndry run - local payload preview:"));
@@ -413,7 +414,7 @@ async function syncAccount(
   // at the saved checkpoint is then its own, so the checkpoint counts and the new id goes on from it.
   const wasRenamed = otherComputers.some(days => days.some(({ end }) => end === checkpoint));
   if (coverage.hasData && !cursor.lastSyncAt && !wasRenamed && records.length &&
-      (options.token || ((options.full || options.since || checkpoint) && pendingRecords(records, config).length))) {
+      (options.token || ((options.full || options.since || checkpoint) && splitRecords(records, config).selected.length))) {
     throw new Error("This machine has no upload history. These records may be already counted. Restore the original sync folder before replaying history.");
   }
 
@@ -441,9 +442,10 @@ async function syncAccount(
   const { held, uploadable: ready } = uploadableRecords(complete, latestUploadTime(Date.now(), coverage.serverNow));
   const { copiedAt, uploaded: elsewhere } = uploadedElsewhere(records, otherComputers);
   let uploadable = ready;
-  let selected = recordsAfterProbe(uploadable, config, coverage, elsewhere);
-  const copied = recordsAfterProbe(uploadable, config, coverage).length - selected.length;
-  if (copied > 0) {
+  const start = cursorAfterProbe(config, coverage);
+  let { selected, sent } = splitRecords(uploadable, start, elsewhere);
+  const copied = elsewhere.size ? splitRecords(uploadable, start).selected.length - selected.length : 0;
+  if (copied) {
     console.log(`left out ${copied} ${copied === 1 ? "message" : "messages"} that another computer of yours already uploaded`);
   }
   // What the other computer had not uploaded when its logs were copied is still in its logs too. It
@@ -452,7 +454,7 @@ async function syncAccount(
   const hasSecondPart = !isSecondPart && selected.some(isBeforeCopy) && !selected.every(isBeforeCopy);
   if (hasSecondPart) {
     uploadable = ready.filter(isBeforeCopy);
-    selected = recordsAfterProbe(uploadable, config, coverage, elsewhere);
+    ({ selected, sent } = splitRecords(uploadable, start, elsewhere));
   }
   if (options.since) {
     const cutoff = parseSince(options.since);
@@ -476,7 +478,7 @@ async function syncAccount(
   }
 
   const post = () => postIngest(apiBase, token, {
-    ...buildPayload(selected, version, machineId),
+    ...buildPayload(selected, version, machineId, sent),
     previousBatchId: coverage.machineBatchId,
     trigger: options.auto ? "auto" : "manual",
   });
@@ -498,7 +500,7 @@ async function syncAccount(
       config.lastSyncMessageId = confirmed.lastSyncMessageId;
       if (!options.token) await saveProgress(config);
     }
-    selected = pendingRecords(uploadable, config, elsewhere);
+    ({ selected, sent } = splitRecords(uploadable, config, elsewhere));
     if (options.since) {
       const cutoff = parseSince(options.since);
       selected = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
@@ -572,8 +574,8 @@ export async function runSync(options: SyncOptions): Promise<SyncResult | null> 
 
   if (options.dryRun) {
     const { held, uploadable } = uploadableRecords(logs, Date.now());
-    const preview = options.full || options.since ? dedupe(uploadable) : pendingRecords(uploadable, stored ?? undefined);
-    printDryRun(preview.filter(row => Date.parse(row.timestamp) >= cutoff));
+    const { selected, sent } = splitRecords(uploadable, options.full || options.since ? undefined : stored ?? undefined);
+    printDryRun(selected.filter(row => Date.parse(row.timestamp) >= cutoff), sent);
     if (held) printSomeUsageWaits();
     return null;
   }

@@ -58,16 +58,26 @@ function emptyPayload(cliVersion: string, machineId: string): IngestPayload {
   };
 }
 
+// The active hours that new records add to a day. The server adds up what it gets, so this is the time
+// of the whole day without the time that was sent before. The new records alone would leave out the
+// pause between the last message of one upload and the first of the next.
+function addedHours(records: RawRecord[], sent: RawRecord[]): number {
+  return Math.round((computeHoursActive([...sent, ...records]) - computeHoursActive(sent)) * 100) / 100;
+}
+
+// The totals of new records for each day and model. sent holds the messages that were uploaded before.
 export function buildPayload(
   records: RawRecord[],
   cliVersion: string,
   machineId: string,
+  sent: RawRecord[] = [],
 ): IngestPayload {
   if (records.length === 0) {
     return emptyPayload(cliVersion, machineId);
   }
 
   const byDay = groupByLocalDay(records);
+  const sentByDay = groupByLocalDay(sent);
   const sessions = new Set<string>();
   let minTimestamp = Number.POSITIVE_INFINITY;
   let maxTimestamp = Number.NEGATIVE_INFINITY;
@@ -76,6 +86,7 @@ export function buildPayload(
     .map(([date, dayRecords]) => {
       const perModel: Record<string, MutableModelBucket> = Object.create(null);
       const daySessions = new Set<string>();
+      const sentOfDay = sentByDay.get(date) ?? [];
 
       for (const record of dayRecords) {
         const timestampMs = new Date(record.timestamp).getTime();
@@ -132,7 +143,7 @@ export function buildPayload(
           cacheCreateTokens: model.cacheCreateTokens,
           cacheReadTokens: model.cacheReadTokens,
           firstMessageAt: model.firstMessageAt,
-          hoursActive: computeHoursActive(model.records),
+          hoursActive: addedHours(model.records, sentOfDay.filter(record => record.model === modelId)),
           inputTokens: model.inputTokens,
           lastMessageAt: model.lastMessageAt,
           messageCount: model.messageCount,
@@ -143,7 +154,7 @@ export function buildPayload(
 
       return {
         date,
-        hoursActive: computeHoursActive(dayRecords),
+        hoursActive: addedHours(dayRecords, sentOfDay),
         perModel: finalPerModel,
         sessionCount: daySessions.size,
       };

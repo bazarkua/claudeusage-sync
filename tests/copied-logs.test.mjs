@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { uploadedElsewhere } from "../dist/aggregate/copied-logs.js";
-import { pendingRecords } from "../dist/commands/sync.js";
+import { splitRecords } from "../dist/commands/sync.js";
 
 // "05T10" is 10:00 UTC on 5 December.
 const at = time => `2026-12-${time}:00:00.000Z`;
@@ -41,7 +41,7 @@ const cases = [
 
 for (const [name, records, days, expected] of cases) {
   test(name, () => {
-    const pending = pendingRecords(records, undefined, uploadedElsewhere(records, [days]).uploaded);
-    assert.deepEqual(pending.map(row => row.messageId), expected);
+    const { selected } = splitRecords(records, undefined, uploadedElsewhere(records, [days]).uploaded);
+    assert.deepEqual(selected.map(row => row.messageId), expected);
   });
 }
