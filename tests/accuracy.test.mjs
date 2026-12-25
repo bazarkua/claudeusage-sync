@@ -56,6 +56,7 @@ async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 20
   let machineId;
   const state = { hasData: false, machineWindowEnd: null, accountWindowEnd: null, ...coverage };
   const server = createServer(async (request, response) => {
+    response.setHeader("Date", new Date().toUTCString());
     let body = "";
     for await (const chunk of request) body += chunk;
     if (request.url.startsWith("/api/coverage")) {
@@ -263,4 +264,36 @@ test("only the uploads from this log folder are corrected, without messages that
   // Each sync asks once or twice, for the current id of this computer and for an earlier one.
   const asked = requests.map(url => url.includes("detail")).filter((flag, index, all) => flag !== all[index - 1]);
   assert.deepEqual([corrections.length, asked], [1, [true, false, true]]);
+});
+
+test("a computer that got a new id with a new name goes on from its checkpoint", async t => {
+  const sent = ago(50 * HOUR);
+  const { sum } = await computer(t, { "a.jsonl": line("sent", sent) + line("new", ago(HOUR)) }, { checkpoint: { lastSyncAt: sent },
+    coverage: { hasData: true, otherComputers: [[{ end: sent, messages: 1, start: sent }]] } });
+  await runSync({});
+  assert.equal(sum("messageCount"), 1);
+});
+
+test("what another computer had not uploaded when its logs were copied goes up on its own", async t => {
+  const [first, last, unsent] = [ago(50 * HOUR), ago(49 * HOUR), ago(HOUR)];
+  const { project, uploads } = await computer(t, { "copied.jsonl": request(ago(51 * HOUR)) + line("a", first) + line("b", last) + line("c", unsent) },
+    { coverage: { hasData: true, otherComputers: [[{ end: last, messages: 2, start: first }]] } });
+  // A minute later. The time that the system keeps for the copied file does not move.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + MINUTE });
+  const own = ago(MINUTE / 2);
+  await writeFile(join(project, "own.jsonl"), request(ago(MINUTE)) + line("d", own));
+  await runSync({});
+  assert.deepEqual(uploads.map(upload => [upload.windowStart, upload.windowEnd]), [[unsent, unsent], [own, own]]);
+});
+
+test("a background sync reads all files when some recent logs are a copy", async t => {
+  const [sent, first, middle, last] = [ago(60 * HOUR), ago(50 * HOUR), ago(49 * HOUR), ago(48 * HOUR)];
+  const { project, uploads } = await computer(t, { "sent.jsonl": line("sent", sent), "first.jsonl": line("first", first),
+    "middle.jsonl": line("middle", middle).replace('"sessionId":"s"', '"sessionId":"other"'), "last.jsonl": line("last", last) },
+  { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" }, coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: null,
+    otherComputers: [[{ end: last, messages: 3, start: first }]] } });
+  const longAgo = new Date(Date.now() - 200 * HOUR);
+  await utimes(join(project, "first.jsonl"), longAgo, longAgo);
+  await runSync({ recentOnly: true });
+  assert.equal(uploads.length, 0);
 });

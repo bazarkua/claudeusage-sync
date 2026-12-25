@@ -37,6 +37,9 @@ const cases = [
   ["a single copied session is left out, and the rest of the day is not",
     [...session("second", "07T12", "06T09", "06T11"), ...session("own", "06T10", "06T07", "06T10")],
     [day("05T08", "05T11", 30), day("06T08", "06T11", 30)], ["own-06T07", "own-06T10"]],
+  ["two copied sessions with the first and the last message of a day do not make the whole day a copy",
+    [...session("first", "07T12", "06T08"), ...session("last", "07T12", "06T11"), ...session("own", "07T12", "06T10")],
+    [day("06T08", "06T11", 30)], ["own-06T10"]],
 ];
 
 for (const [name, records, days, expected] of cases) {
