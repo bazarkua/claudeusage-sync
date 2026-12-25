@@ -4,7 +4,7 @@ import { setTimeout as wait } from "node:timers/promises";
 
 import { installedVersion } from "../auto/app-copy.js";
 import { appFolder, checkSettings, claudeDir, hasHooks, hooksSwitchedOffIn, settingsFile } from "../auto/claude-settings.js";
-import { RUN_GAP_MS } from "../auto/schedule.js";
+import { runGap } from "../auto/schedule.js";
 import { readAutoState, writeAutoState } from "../auto/state.js";
 import { isNewer, newestVersion } from "../new-version.js";
 import { readPackageInfo } from "../package.js";
@@ -30,6 +30,7 @@ export async function runManualSync(options: SyncOptions): Promise<void> {
     if (!result.uploaded && result.plan?.allowed === false) {
       console.log(chalk.yellow("Your plan does not allow syncing now. Open https://www.claudeusage.com/billing."));
     }
+    printArena(result.arena);
     // The upload is done. A problem with auto upload must not look like a failed sync.
     await keepAutoUploadGoing(result).catch((error: unknown) => {
       console.log(chalk.yellow(error instanceof Error ? error.message : String(error)));
@@ -42,7 +43,17 @@ export async function runManualSync(options: SyncOptions): Promise<void> {
   }
 }
 
-async function keepAutoUploadGoing({ uploaded, plan }: SyncResult): Promise<void> {
+// Says that somebody waits for an answer, because many members open the website only now and then.
+function printArena({ live, news, offers }: NonNullable<SyncResult["arena"]> = { live: [], news: 0, offers: 0 }): void {
+  const parts = [
+    ...(offers ? [`${offers} open battle ${offers === 1 ? "offer" : "offers"}`] : []),
+    ...(live.length ? [`${live.length} live ${live.length === 1 ? "battle" : "battles"}`] : []),
+    ...(news ? [`${news} new ${news === 1 ? "answer or result" : "answers or results"}`] : []),
+  ];
+  if (parts.length) console.log(chalk.bold("arena:"), `${parts.join(", ")},`, chalk.hex("#d97757")("https://www.claudeusage.com/arena"));
+}
+
+async function keepAutoUploadGoing({ arena, uploaded, plan }: SyncResult): Promise<void> {
   // `auto off` can leave the hooks in a settings file that it could not change. They stay without
   // effect: only the member can turn auto upload on again.
   if ((await readAutoState()).answer === "no") return;
@@ -50,7 +61,7 @@ async function keepAutoUploadGoing({ uploaded, plan }: SyncResult): Promise<void
     const installed = installedVersion();
     if (!installed || isNewer(version, installed)) {
       await turnAutoOn();
-      console.log(chalk.gray(`auto upload now runs version ${version}.`));
+      console.log(chalk.gray(`auto upload now runs version ${version}. While you have a live battle, it uploads up to once an hour.`));
     }
   } else if (plan?.allowed === false || !(await shouldAsk()) || !(await askOnce())) {
     return;
@@ -61,7 +72,7 @@ async function keepAutoUploadGoing({ uploaded, plan }: SyncResult): Promise<void
     ...state,
     answer: "yes",
     lastGoodAt: new Date(now).toISOString(),
-    nextAt: new Date(now + RUN_GAP_MS).toISOString(),
+    nextAt: new Date(now + runGap(arena?.live.length)).toISOString(),
     // "Nothing new" alone does not prove that the plan is back.
     paused: state.paused === "plan" && !uploaded && !plan?.allowed ? "plan" : undefined,
   });
@@ -86,7 +97,8 @@ async function askOnce(): Promise<boolean> {
   console.log(chalk.bold("\nKeep your profile up to date by itself?"));
   console.log("Claude Code deletes the logs of terminal sessions after 30 days by default. Usage that is on");
   console.log("your profile by then stays there.");
-  console.log("Yes uploads new totals in the background when a session ends, at most every 6 hours.");
+  console.log("Yes uploads new totals in the background when a session ends, at most every 6 hours, and at most");
+  console.log("every hour while you have a live battle in the arena.");
   console.log(`It adds two small hooks to ${settingsFile(claudeDir())}`);
   console.log(`and a copy of this program to ${appFolder()}.`);
   console.log(chalk.gray("Turn it off at any time: npx claudeusage-sync auto off"));

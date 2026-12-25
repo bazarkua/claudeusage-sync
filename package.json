@@ -1,6 +1,6 @@
 {
   "name": "claudeusage-sync",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Claude Code usage tracker and leaderboard: sync daily token and cost totals from all your computers to claudeusage.com",
   "keywords": [
     "claude",

@@ -187,7 +187,8 @@ npx claudeusage-sync auto off
 ```
 
 New usage then uploads in the background when a Claude Code session ends, at most every
-6 hours. When the last good sync is about a day old, it also runs at the start of a session.
+6 hours. While you have a live battle in the [arena](https://www.claudeusage.com/arena), it is
+at most every hour, so both players see a fresh score. When the last good sync is about a day old, it also runs at the start of a session.
 It prints nothing, never opens a browser and does not make Claude Code wait.
 
 `auto on` writes these things:

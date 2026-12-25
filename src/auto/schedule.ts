@@ -7,6 +7,9 @@ const HOUR_MS = 60 * 60_000;
 // Every upload cuts the day once, and the active time across the cut is lost. Six hours keep that
 // loss under one percent.
 export const RUN_GAP_MS = 6 * HOUR_MS;
+// In a live battle both players want to see the score, and the last evening must not get lost. Not
+// more often: the score is public and would show when somebody works.
+export const runGap = (liveBattles = 0): number => liveBattles > 0 ? HOUR_MS : RUN_GAP_MS;
 // A session start only catches up when nothing went well for about a day.
 const CATCH_UP_AFTER_MS = 20 * HOUR_MS;
 // The longest pause we ever save is a day. A longer one comes from a clock that was wrong.

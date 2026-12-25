@@ -30,6 +30,10 @@ const coverageResponseSchema = z.object({
   // Whether the account may add new usage, and the day the trial or a canceled plan ends. Servers
   // from before version 0.5.0 of this package do not send it.
   plan: z.object({ allowed: z.boolean(), trial: z.boolean(), until: z.string().nullable() }).optional(),
+  // The battles of this member: when each live one gets its result, how many answers and results are
+  // new, and how many offers wait for an answer. Older servers do not send it. An upload never fails
+  // because of it, so the server may change it later.
+  arena: z.object({ live: z.array(z.string()), news: z.number(), offers: z.number() }).optional().catch(undefined),
   // Uploads that came without price detail, from versions before 0.5.0. Versions
   // before 0.4.3 also left out the files of subagents. Older servers don't send this.
   uploadsWithoutDetail: z.array(z.object({ end: z.string(), start: z.string(), subagents: z.boolean() })).optional(),

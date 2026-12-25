@@ -115,6 +115,25 @@ test("the end of a session uploads new usage without a word, and the next one wa
   assert.equal(computer.requests.length, asked);
 });
 
+test("a live battle makes the next upload due after an hour, and a sync by hand tells about the arena", async (t) => {
+  let arena = { live: [at(40), at(90)], news: 1, offers: 1 };
+  const computer = await linkedComputer(t, { coverage: () => [200,
+    { accountWindowEnd: null, hasData: false, machineWindowEnd: null, plan: { allowed: true, trial: false, until: null }, arena }] });
+  const hoursToNext = async () => Math.round((Date.parse((await computer.readState()).nextAt) - Date.now()) / HOUR);
+  await endSession(computer);
+  await finished(computer);
+  assert.equal(await hoursToNext(), 1);
+
+  process.env.CLAUDEUSAGE_API = computer.apiBase;
+  t.after(() => { delete process.env.CLAUDEUSAGE_API; });
+  const sync = async () => (await promisify(execFile)(process.execPath, [CLI])).stdout;
+  assert.match(await sync(), /arena: 1 open battle offer, 2 live battles, 1 new answer or result, https:\/\/www\.claudeusage\.com\/arena\n/);
+  assert.equal(await hoursToNext(), 1);
+  arena = { live: [], news: 0, offers: 0 };
+  assert.doesNotMatch(await sync(), /arena/);
+  assert.equal(await hoursToNext(), 6);
+});
+
 test("a hook without Node or without our files does not fail", { skip: process.platform === "win32" }, async (t) => {
   const computer = await linkedComputer(t);
   await endSession(computer, "/nowhere");

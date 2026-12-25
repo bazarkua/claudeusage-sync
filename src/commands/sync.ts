@@ -48,8 +48,9 @@ export type SyncOptions = {
 
 export type SyncResult = {
   uploaded: boolean;
-  // What the server said about the plan. An older server does not say it.
+  // What the server said about the plan and the battles. An older server does not say it.
   plan?: Coverage["plan"];
+  arena?: Coverage["arena"];
 };
 
 export function parseSince(value: string): number {
@@ -441,7 +442,7 @@ async function syncAccount(
   }
   if (selected.length === 0) {
     printNothingToUpload(held);
-    return { uploaded: false, plan: coverage.plan };
+    return { uploaded: false, plan: coverage.plan, arena: coverage.arena };
   }
 
   if (detectOutputTokenUndercount(selected)) {
@@ -482,7 +483,7 @@ async function syncAccount(
     }
     if (selected.length === 0) {
       printNothingToUpload(held);
-      return { uploaded: false, plan: coverage.plan };
+      return { uploaded: false, plan: coverage.plan, arena: coverage.arena };
     }
     result = await post();
   }
@@ -502,7 +503,7 @@ async function syncAccount(
     : `synced ${result.newRecords} day-buckets (${result.messageCount} messages)`));
   if (held) printSomeUsageWaits();
   console.log(chalk.bold("\nprofile:"), chalk.hex("#d97757")(`${apiBase}/dashboard`));
-  return { uploaded: true, plan: coverage.plan };
+  return { uploaded: true, plan: coverage.plan, arena: coverage.arena };
 }
 
 // null: the server was not asked, as in a preview or without a record in the date range.

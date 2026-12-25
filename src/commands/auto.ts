@@ -55,7 +55,8 @@ export async function runAutoOn(): Promise<void> {
   const { paused } = await readAutoState();
   const switchedOff = await hooksSwitchedOffIn(claudeDir());
   console.log(chalk.green("auto upload is on."));
-  console.log("New usage uploads in the background when a Claude Code session ends, at most every 6 hours.");
+  console.log("New usage uploads in the background when a Claude Code session ends, at most every 6 hours,");
+  console.log("and at most every hour while you have a live battle in the arena.");
   console.log(chalk.gray(`Added two hooks to ${settingsFile(claudeDir())} and a copy of this program to ${appFolder()}.`));
   console.log(chalk.gray("Check it: npx claudeusage-sync status. Turn it off: npx claudeusage-sync auto off"));
   if (switchedOff) console.log(chalk.yellow(hooksOffWarning(switchedOff)));
