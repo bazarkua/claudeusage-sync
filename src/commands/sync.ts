@@ -410,7 +410,10 @@ async function syncAccount(
   // so that whole instant counts as sent.
   const cursor: Cursor = confirmed.lastSyncAt && confirmed.lastSyncAt === closedAt
     ? { lastSyncAt: closedAt } : confirmed;
-  if (coverage.hasData && !cursor.lastSyncAt && records.length &&
+  // Before version 0.4.4 a new hostname gave a computer a new id. An upload of this account that ended
+  // at the saved checkpoint is then its own, so the checkpoint counts and the new id goes on from it.
+  const wasRenamed = otherComputers.some(days => days.some(({ end }) => end === checkpoint));
+  if (coverage.hasData && !cursor.lastSyncAt && !wasRenamed && records.length &&
       (options.token || ((options.full || options.since || checkpoint) && pendingRecords(records, config).length))) {
     throw new Error("This machine has no upload history. These records may be already counted. Restore the original sync folder before replaying history.");
   }
