@@ -52,12 +52,14 @@ async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 20
   }
   const uploads = [];
   const corrections = [];
+  const requests = [];
   let machineId;
   const state = { hasData: false, machineWindowEnd: null, accountWindowEnd: null, ...coverage };
   const server = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
     if (request.url.startsWith("/api/coverage")) {
+      requests.push(request.url);
       const { searchParams } = new URL(request.url, "http://localhost");
       const id = searchParams.get("machineId");
       machineId ??= id;
@@ -68,7 +70,8 @@ async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 20
     if (request.url === "/api/ingest/detail") {
       corrections.push(JSON.parse(body));
       response.writeHead(detailStatus);
-      if (detailStatus === 200) state.uploadsWithoutDetail = [];
+      const { uploads: ids } = corrections.at(-1);
+      if (detailStatus === 200) state.uploadsWithoutDetail = state.uploadsWithoutDetail?.filter(({ id }) => ids && !ids.includes(id));
       return response.end(JSON.stringify({ correctedDays: 1 }));
     }
     const upload = JSON.parse(body);
@@ -83,7 +86,7 @@ async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 20
   await writeConfig({ apiBase, token: "cu_live_" + randomBytes(24).toString("hex"), ...checkpoint });
   const sum = field => uploads.flatMap(({ dailyBuckets }) => dailyBuckets)
     .reduce((total, { perModel }) => total + perModel[MODEL][field], 0);
-  return { corrections, project, sum, uploads };
+  return { corrections, project, requests, sum, uploads };
 }
 
 test("a response that is added to a file after it was read is not lost", async t => {
@@ -227,4 +230,37 @@ test("a folder without usage gives an error that names it, before any sign-in", 
   await rm(join(process.env.CLAUDEUSAGE_CONFIG_DIR, ".claudeusage"), { recursive: true });
   await assert.rejects(runSync({}), error =>
     error.message.includes(join(project, "..")) && error.message.includes("CLAUDE_CONFIG_DIR"));
+});
+
+test("only the uploads from this log folder are corrected, without messages that they left out", async t => {
+  const times = Array.from({ length: 10 }, (_, index) => ago((100 - index) * HOUR));
+  const [a, b, late, end, c, d, e, f, lone, sent] = times;
+  const upload = (id, start, until, messages) => ({ end: until, id, messages, start, subagents: true });
+  const { corrections, project, requests } = await computer(t, {
+    "one.jsonl": line("a", a) + line("end", end) + line("c", c) + line("d", d) + line("lone", lone) + line("sent", sent),
+    // The response "late" was not complete when the first upload ran.
+    "two.jsonl": line("b", b) + line("late", late) + line("e", e),
+  }, { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" },
+    coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: null, uploadsWithoutDetail: [
+      upload("left-one-out", a, end, 3),
+      // The logs with its first and last message were deleted, but three of its five messages are here.
+      upload("edges-gone", ago(96.5 * HOUR), f, 5),
+      // One of nine messages: these are from another log folder.
+      upload("other-folder", ago(92.5 * HOUR), ago(91.5 * HOUR), 9),
+    ] } });
+  await runSync({ recentOnly: true });
+  const [{ pieces, uploads }] = corrections;
+  assert.deepEqual(uploads, ["left-one-out", "edges-gone"]);
+  assert.deepEqual(pieces.map(piece => piece.firstMessageAt), [a, b, end, c, d, e]);
+
+  // The third upload stays open. The next background sync does not ask for it and leaves old files alone.
+  const longAgo = new Date(Date.now() - 200 * HOUR);
+  await utimes(join(project, "two.jsonl"), longAgo, longAgo);
+  await chmod(join(project, "two.jsonl"), 0o000);
+  await runSync({ recentOnly: true });
+  await chmod(join(project, "two.jsonl"), 0o600);
+  await runSync({});
+  // Each sync asks once or twice, for the current id of this computer and for an earlier one.
+  const asked = requests.map(url => url.includes("detail")).filter((flag, index, all) => flag !== all[index - 1]);
+  assert.deepEqual([corrections.length, asked], [1, [true, false, true]]);
 });

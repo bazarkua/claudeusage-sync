@@ -43,8 +43,11 @@ const coverageResponseSchema = z.object({
   // days for each of them, the oldest first. Older servers don't send it.
   otherComputers: z.array(z.array(uploadedDaySchema)).default([]),
   // Uploads that came without price detail, from versions before 0.5.0. Versions
-  // before 0.4.3 also left out the files of subagents. Older servers don't send this.
-  uploadsWithoutDetail: z.array(z.object({ end: z.string(), start: z.string(), subagents: z.boolean() })).optional(),
+  // before 0.4.3 also left out the files of subagents. Older servers don't send
+  // this, or don't send the id and the number of messages.
+  uploadsWithoutDetail: z.array(z.object({
+    end: isoTime, id: z.string().optional(), messages: z.number().optional(), start: isoTime, subagents: z.boolean(),
+  })).default([]),
 });
 
 export type Coverage = z.infer<typeof coverageResponseSchema> & {
@@ -159,7 +162,8 @@ const detailResponseSchema = z.object({ correctedDays: z.number() });
 export async function postMissingDetail(
   apiBase: string,
   token: string,
-  payload: { machineId: string; pieces: DetailPiece[]; windowEnd: string },
+  // uploads: the ids of the uploads that these pieces complete.
+  payload: { machineId: string; pieces: DetailPiece[]; uploads?: string[]; windowEnd: string },
 ): Promise<number> {
   const response = await fetch(`${apiBase}/api/ingest/detail`, {
     body: JSON.stringify(payload),
@@ -174,15 +178,16 @@ export async function postMissingDetail(
 // Read-only probe of what the server already has for this account/machine, used to
 // reconcile a possibly-stale local watermark before declaring "nothing to sync".
 // Reuses the NeedsReauth / RateLimited contract so callers funnel a rejected token
-// into the same re-auth path as ingest.
+// into the same re-auth path as ingest. The server reads many receipts to answer detail
+// and others, so only a sync asks for them.
 export async function getCoverage(
   apiBase: string,
   token: string,
   machineId: string,
-  { limitMs = ANSWER_LIMIT_MS, others = false } = {},
+  { detail = false, limitMs = ANSWER_LIMIT_MS, others = false } = {},
 ): Promise<Coverage> {
   const response = await fetch(
-    `${apiBase}/api/coverage?machineId=${encodeURIComponent(machineId)}&detail${others ? "&others" : ""}`,
+    `${apiBase}/api/coverage?machineId=${encodeURIComponent(machineId)}${detail ? "&detail" : ""}${others ? "&others" : ""}`,
     {
       headers: { authorization: `Bearer ${token}` },
       method: "GET",

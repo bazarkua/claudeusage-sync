@@ -318,39 +318,63 @@ function isAfter(a: ServerCursor, b: ServerCursor): boolean {
 // syncAccount need the record of the checkpoint and of the last receipt.
 function recentFilesAreEnough(records: RawRecord[], checkpoint: Cursor, coverage: Coverage): boolean {
   const { lastSyncAt, lastSyncMessageId } = checkpoint;
-  if (!coverage.hasData || hasCopiedLogs(records, coverage.otherComputers) || coverage.uploadsWithoutDetail?.length || !lastSyncAt || !coverage.machineWindowEnd ||
+  if (!coverage.hasData || hasCopiedLogs(records, coverage.otherComputers) || coverage.uploadsWithoutDetail.length || !lastSyncAt || !coverage.machineWindowEnd ||
       Date.parse(coverage.machineWindowEnd) < Date.parse(lastSyncAt)) return false;
   return !confirmedCursor(records, coverage).unknownKey &&
     records.some(row => Date.parse(row.timestamp) === Date.parse(lastSyncAt) &&
       (!lastSyncMessageId || recordWatermarkKey(row) === lastSyncMessageId));
 }
 
+// The messages of an earlier upload, or none when it came from another log folder. messages are all
+// messages in this folder, in time order, and times the times of all their lines.
+function messagesOfUpload(upload: Coverage["uploadsWithoutDetail"][number], messages: RawRecord[], times: Set<string>): RawRecord[] {
+  const { end, messages: count, start, subagents } = upload;
+  const inside = messages.filter(row => row.timestamp >= start && row.timestamp <= end && (subagents || !row.file?.isSubagent));
+  // An upload starts and ends with one of its messages. When neither is here, it is from this folder
+  // only if most of its messages are: then somebody deleted the logs that held these two.
+  const isFromHere = times.has(start) || times.has(end) ||
+    (count !== undefined && inside.length <= count && inside.length * 2 >= count);
+  if (!isFromHere) return [];
+  // Versions before 0.4.4 did not wait for a response that was still being written, so it was never
+  // uploaded. In each file, that can only be the last message up to the end of the upload.
+  const missed = count === undefined ? 0 : inside.length - count;
+  if (missed <= 0) return inside;
+  const lastOfFile = new Map(inside.map(row => [row.file, row]));
+  const unfinished = new Set([...lastOfFile.values()].filter(row => row.timestamp !== end)
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, missed));
+  return inside.filter(row => !unfinished.has(row));
+}
+
 // Before version 0.5.0 an upload did not say which tokens have their own price, so
 // the server's cost of that usage is too low. This sends the missing part from the
 // logs that are still here. The server takes it once. Whatever goes wrong, new
-// usage still uploads, and the next sync tries again.
-async function correctEarlierUploads(config: Config, records: RawRecord[], machines: MachineCoverage[]): Promise<void> {
-  if (!machines.some(({ coverage }) => coverage.uploadsWithoutDetail?.length)) return;
+// usage still uploads, and the next sync tries again. Returns whether there were such
+// uploads and this folder has nothing more for them.
+async function correctEarlierUploads(config: Config, records: RawRecord[], machines: MachineCoverage[]): Promise<boolean> {
+  if (!machines.some(({ coverage }) => coverage.uploadsWithoutDetail.length)) return false;
   const times = new Set(records.map(row => row.timestamp));
+  const messages = dedupe(records);
   let corrected = 0;
-  for (const { id, coverage: { machineWindowEnd, uploadsWithoutDetail = [] } } of machines) {
-    // An upload starts and ends with one of its messages. When neither is in these
-    // logs, it came from another log folder, and these messages were not in it.
+  let isDone = true;
+  for (const { id: machineId, coverage: { machineWindowEnd: windowEnd, uploadsWithoutDetail } } of machines) {
     const uploads = uploadsWithoutDetail
-      .map(({ start, end, subagents }) => ({ end: new Date(end).toISOString(), start: new Date(start).toISOString(), subagents }))
-      .filter(({ start, end }) => times.has(start) || times.has(end));
-    if (!machineWindowEnd || !uploads.length) continue;
-    const pieces = detailPieces(dedupe(records.filter(row => uploads.some(({ start, end, subagents }) =>
-      row.timestamp >= start && row.timestamp <= end && (subagents || !row.file?.isSubagent)))));
+      .map(upload => ({ id: upload.id, messages: messagesOfUpload(upload, messages, times) }))
+      .filter(upload => upload.messages.length);
+    if (!windowEnd || !uploads.length) continue;
+    const pieces = uploads.flatMap(upload => detailPieces(upload.messages));
+    const ids = uploads.flatMap(({ id }) => id ?? []);
     try {
-      corrected += await postMissingDetail(config.apiBase, config.token, { machineId: id, pieces, windowEnd: machineWindowEnd });
+      corrected += await postMissingDetail(config.apiBase, config.token,
+        { machineId, pieces, ...(ids.length ? { uploads: ids } : {}), windowEnd });
     } catch {
+      isDone = false;
       console.log(chalk.gray("Could not correct the cost of earlier days. The next sync tries again."));
     }
   }
   if (corrected) {
     console.log(`corrected the estimated cost of ${corrected} earlier ${corrected === 1 ? "day" : "days"}`);
   }
+  return isDone;
 }
 
 async function syncAccount(
@@ -365,10 +389,14 @@ async function syncAccount(
   // A prior request may have committed after a lost response, or used
   // --token without changing the local checkpoint. Always check the server.
   let machineId = getMachineId(false, Boolean(checkpoint));
-  let coverage = await getCoverage(apiBase, token, machineId, { others: true });
+  // Some uploads never get their price detail, because their logs are gone. A background sync asks for
+  // them only until this log folder was searched, because the search reads all files.
+  const claudeDir = resolveClaudeDir();
+  const detail = !(options.recentOnly && config.detailSearchedIn?.includes(claudeDir));
+  let coverage = await getCoverage(apiBase, token, machineId, { detail, others: true });
   const { otherComputers } = coverage;
   const complete = logs.partial && !recentFilesAreEnough(logs.records, config, coverage)
-    ? await readLogs(resolveClaudeDir()) : logs;
+    ? await readLogs(claudeDir) : logs;
   const { partial, records } = complete;
   const machines: MachineCoverage[] = [{ id: machineId, coverage }];
   let closedAt: string | undefined;
@@ -379,7 +407,7 @@ async function syncAccount(
     let best = { id: machineId, coverage, cursor: confirmedCursor(records, coverage, config, false) };
     const cursors = [best.cursor];
     for (const id of otherMachineIds(machineId)) {
-      const other = await getCoverage(apiBase, token, id);
+      const other = await getCoverage(apiBase, token, id, { detail });
       machines.push({ id, coverage: other });
       const cursor = confirmedCursor(records, other, config, false);
       cursors.push(cursor);
@@ -435,7 +463,10 @@ async function syncAccount(
     }
   }
   // The server takes a correction once, so it must come from all logs.
-  if (!partial) await correctEarlierUploads(config, records, machines);
+  if (!partial && !isSecondPart && await correctEarlierUploads(config, records, machines) && !options.token) {
+    config.detailSearchedIn = [...new Set([...(config.detailSearchedIn ?? []), claudeDir])];
+    await saveProgress(config);
+  }
 
   // Only the upload leaves future records out. The checks above need them to
   // recognize an earlier upload when this computer's clock is now too slow.

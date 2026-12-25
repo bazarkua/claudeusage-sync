@@ -11,6 +11,8 @@ const configSchema = z.object({
   apiBase: z.string().url().transform((base) =>
     base.replace(/\/$/, "").replace(/^https:\/\/claudeusage\.com$/, "https://www.claudeusage.com")),
   consentAcceptedAt: z.string().optional(),
+  // The log folders that were searched for the price detail of uploads from before version 0.5.0.
+  detailSearchedIn: z.array(z.string()).optional(),
   lastSyncAt: z.string().optional(),
   lastSyncMessageId: z.string().optional(),
   // When the server last accepted an upload. lastSyncAt is the time of the newest uploaded message.
