@@ -13,7 +13,7 @@ export const MAX_HELD_MINUTES = 30;
 const UNSURE_HELD_MINUTES = 10;
 // A request can take a moment to reach its file. While we watched 284 responses
 // being written, a margin of 0 seconds was already enough.
-const REQUEST_WRITE_DELAY_MS = 5_000;
+export const REQUEST_WRITE_DELAY_MS = 5_000;
 
 export type LogRead = {
   // Every message up to this time (in milliseconds) is in records.

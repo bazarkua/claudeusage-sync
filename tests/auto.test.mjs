@@ -92,7 +92,7 @@ async function endSession({ claude, files }, nodeFolder = dirname(process.execPa
 }
 
 async function finished({ files, readState }) {
-  for (let tries = 0; tries < 200; tries += 1) {
+  for (let tries = 0; tries < 400; tries += 1) {
     await wait(50);
     const { lastRun } = await readState();
     if (lastRun && lastRun.result !== "unfinished" && !(await exists(files.lock))) return readState();
@@ -104,6 +104,10 @@ const exists = (path) => access(path).then(() => true, () => false);
 
 test("the end of a session uploads new usage without a word, and the next one waits", async (t) => {
   const computer = await linkedComputer(t);
+  // The answer comes at the very end, as with `claude -p`.
+  await writeFile(join(computer.claude, "projects", "demo", "a.jsonl"), [{ timestamp: at(-0.001), type: "user" },
+    { timestamp: at(0), message: { id: "one", model: "claude-sonnet-4-6", stop_reason: "end_turn", usage: { input_tokens: 3 } } }]
+    .map((line) => JSON.stringify(line)).join("\n"));
   await endSession(computer);
   const { lastRun, nextAt, paused } = await finished(computer);
   assert.deepEqual([lastRun.result, paused], ["uploaded", undefined]);
@@ -147,7 +151,7 @@ test("a broken status file costs one early upload, not one at every session end"
   const computer = await linkedComputer(t);
   await writeFile(computer.files.state, '{"answer":"y');
   await endSession(computer);
-  for (let tries = 0; tries < 200 && !computer.uploads.length; tries += 1) await wait(50);
+  for (let tries = 0; tries < 400 && !computer.uploads.length; tries += 1) await wait(50);
   await wait(500);
   const { answer, nextAt } = await computer.readState();
   assert.equal(answer, "yes");

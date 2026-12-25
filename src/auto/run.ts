@@ -2,6 +2,7 @@
 // question, no browser. What happened goes into auto.json, where `status` reads it.
 import { rm } from "node:fs/promises";
 import { constants, getPriority, setPriority } from "node:os";
+import { setTimeout as wait } from "node:timers/promises";
 
 import {
   getCoverage, IngestConflict, isOffline, NeedsReauth, PlanRequired, RateLimited,
@@ -9,6 +10,7 @@ import {
 import { ConfigUnreadable, readConfig } from "../auth/config.js";
 import { getMachineId } from "../auth/machine.js";
 import { runSync } from "../commands/sync.js";
+import { REQUEST_WRITE_DELAY_MS } from "../parse/read-logs.js";
 import { installedVersion } from "./app-copy.js";
 import { isDue, RUN_GAP_MS, RUN_LIMIT_MS, runGap, takeLock, type AutoState, type RunResult } from "./schedule.js";
 import { lockFile, readAutoState, writeAutoState } from "./state.js";
@@ -26,6 +28,9 @@ async function upload(): Promise<Outcome> {
   // gigabytes would be for nothing.
   const { arena, plan } = await getCoverage(config.apiBase, config.token, getMachineId(false, Boolean(config.lastSyncAt)));
   if (plan && !plan.allowed) return { result: "plan", waitMs: 24 * HOUR_MS };
+  // The session has just ended, and a sync leaves out the last seconds. After a short session, such as
+  // one of `claude -p`, that would be everything, and the next run comes hours later.
+  await wait(REQUEST_WRITE_DELAY_MS + 1_000);
   const uploaded = (await runSync({ auto: true, recentOnly: true }))?.uploaded;
   return { result: uploaded ? "uploaded" : "nothing-new", waitMs: runGap(arena?.live.length), planAllowed: uploaded || plan?.allowed };
 }
