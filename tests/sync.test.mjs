@@ -63,10 +63,11 @@ test("records from the future wait for their date and are then counted once", ()
   assert.equal(total("inputTokens"), 4 * 10);
 });
 
-test("the server clock decides only when this computer runs more than five minutes ahead", () => {
+test("no record goes up that is later than the clock of the server", () => {
   const minute = 60_000;
-  assert.equal(latestUploadTime(105 * minute, 100 * minute), 105 * minute);
-  assert.equal(latestUploadTime(106 * minute, 100 * minute), 100 * minute);
+  assert.equal(latestUploadTime(103 * minute, 100 * minute), 100 * minute + 999);
+  // The server sends whole seconds, so 0.5 seconds more is the same time.
+  assert.equal(latestUploadTime(100 * minute + 500, 100 * minute), 100 * minute + 500);
   assert.equal(latestUploadTime(50 * minute, 100 * minute), 50 * minute);
   assert.equal(latestUploadTime(50 * minute, NaN), 50 * minute);
 });

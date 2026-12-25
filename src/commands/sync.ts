@@ -29,8 +29,6 @@ import { startSpinner } from "../spinner.js";
 
 const DEFAULT_API = "https://www.claudeusage.com";
 const { version } = readPackageInfo(import.meta.url);
-// The server refuses an upload that ends more than this far ahead of its clock.
-const MAX_CLOCK_LEAD_MS = 5 * 60_000;
 // A recent-files read goes back this far before the checkpoint. It must reach the
 // start of the checkpoint's day, so that a session of that day is not counted twice.
 const RECENT_FILES_MARGIN_MS = 48 * 60 * 60_000;
@@ -125,11 +123,12 @@ export function pendingRecords(records: RawRecord[], cursor?: Cursor, elsewhere:
   return selected;
 }
 
-// The latest time a record may have and still be uploaded. Usually that is this
-// computer's own time, so a clock that is a little fast changes nothing. A clock
-// too fast for the server would block every upload, so then the server's counts.
+// The latest time a record may have and still be uploaded. When this computer's clock is fast, that is
+// the server's time: the next sync starts after the newest uploaded record, and once the clock is
+// right again, new records would have an earlier time and look sent. The server gives its time in
+// whole seconds, or NaN when its reply has none.
 export function latestUploadTime(localNow: number, serverNow: number): number {
-  return localNow - serverNow > MAX_CLOCK_LEAD_MS ? serverNow : localNow;
+  return Number.isNaN(serverNow) ? localNow : Math.min(localNow, serverNow + 999);
 }
 
 // Leaves out records dated after the limit, which a wrong clock can write. One
