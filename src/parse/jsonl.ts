@@ -11,6 +11,13 @@ export const FAILED_REQUEST_MODEL = "<synthetic>";
 // https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing
 const LONG_PROMPT_TOKENS = 100_000;
 
+export type LogFile = {
+  // When the file was last changed on this computer, in milliseconds. Copying a file sets it too.
+  changedAt: number;
+  // Whether a subagent wrote it. Its file is next to the one of the session.
+  isSubagent: boolean;
+};
+
 export type RawRecord = {
   continuation?: boolean;
   // The part of cacheCreateTokens that was written for one hour, not for five minutes.
@@ -18,6 +25,8 @@ export type RawRecord = {
   cacheCreateTokens: number;
   cacheReadTokens: number;
   fast: boolean;
+  // The log file of this line. readLogs sets it.
+  file?: LogFile;
   inputTokens: number;
   longPrompt: boolean;
   messageId: string;
@@ -26,8 +35,6 @@ export type RawRecord = {
   requestId: string;
   sessionId: string;
   stopReason: string | null;
-  // Set for a line from a subagent's own file.
-  subagentFile?: true;
   timestamp: string;
 };
 

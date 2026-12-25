@@ -1,5 +1,6 @@
 import chalk from "chalk";
 
+import { hasCopiedLogs, uploadedElsewhere } from "../aggregate/copied-logs.js";
 import { buildPayload, hashWatermark, latestWatermark } from "../aggregate/payload.js";
 import { detailPieces } from "../aggregate/price-detail.js";
 import {
@@ -67,21 +68,23 @@ type MachineCoverage = { id: string; coverage: Coverage };
 
 type Cursor = Pick<Config, "lastSyncAt" | "lastSyncMessageId">;
 
-// Tells for each record whether the cursor covers it, so whether it was sent. A
-// cursor without a message key covers every message at its instant.
-function coveredBy(cursor: Cursor | undefined): (record: RawRecord) => boolean {
-  if (!cursor?.lastSyncAt) return () => false;
+// Tells for each record whether it was sent: the cursor covers it, or another computer sent it.
+// A cursor without a message key covers every message at its instant.
+function coveredBy(cursor: Cursor | undefined, elsewhere: ReadonlySet<string>): (record: RawRecord) => boolean {
+  const isElsewhere = (record: RawRecord) => elsewhere.size > 0 && elsewhere.has(recordWatermarkKey(record));
+  if (!cursor?.lastSyncAt) return isElsewhere;
   const { lastSyncMessageId } = cursor;
   const lastSyncAt = new Date(cursor.lastSyncAt).toISOString();
   return record => record.timestamp < lastSyncAt ||
-    (record.timestamp === lastSyncAt && (!lastSyncMessageId || recordWatermarkKey(record) <= lastSyncMessageId));
+    (record.timestamp === lastSyncAt && (!lastSyncMessageId || recordWatermarkKey(record) <= lastSyncMessageId)) ||
+    isElsewhere(record);
 }
 
 // A streaming request can produce multiple lines straddling the checkpoint.
 // Once an earlier line was counted, uploading the final cumulative counters
 // again would count the same input and message twice.
-export function pendingRecords(records: RawRecord[], cursor?: Cursor): RawRecord[] {
-  const isCovered = coveredBy(cursor);
+export function pendingRecords(records: RawRecord[], cursor?: Cursor, elsewhere: ReadonlySet<string> = new Set()): RawRecord[] {
+  const isCovered = coveredBy(cursor, elsewhere);
   const counted = new Map<string, RawRecord>();
   const daySessions = new Set<string>();
   const sessionKey = (record: RawRecord) => toLocalDateKey(new Date(record.timestamp)) + ":" + record.sessionId;
@@ -174,13 +177,14 @@ export function recordsAfterProbe(
   records: RawRecord[],
   checkpoint: Cursor | undefined,
   coverage: Pick<Coverage, "hasData" | "machineWindowEnd">,
+  elsewhere?: ReadonlySet<string>,
 ): RawRecord[] {
   const serverEnd = coverage.machineWindowEnd ? new Date(coverage.machineWindowEnd).toISOString() : undefined;
   if (checkpoint?.lastSyncAt && coverage.hasData &&
       !(serverEnd && Date.parse(serverEnd) > Date.parse(checkpoint.lastSyncAt))) {
-    return pendingRecords(records, checkpoint);
+    return pendingRecords(records, checkpoint, elsewhere);
   }
-  return pendingRecords(records, { lastSyncAt: serverEnd });
+  return pendingRecords(records, { lastSyncAt: serverEnd }, elsewhere);
 }
 
 function printDryRun(records: RawRecord[]) {
@@ -314,7 +318,7 @@ function isAfter(a: ServerCursor, b: ServerCursor): boolean {
 // syncAccount need the record of the checkpoint and of the last receipt.
 function recentFilesAreEnough(records: RawRecord[], checkpoint: Cursor, coverage: Coverage): boolean {
   const { lastSyncAt, lastSyncMessageId } = checkpoint;
-  if (!coverage.hasData || coverage.uploadsWithoutDetail?.length || !lastSyncAt || !coverage.machineWindowEnd ||
+  if (!coverage.hasData || hasCopiedLogs(records, coverage.otherComputers) || coverage.uploadsWithoutDetail?.length || !lastSyncAt || !coverage.machineWindowEnd ||
       Date.parse(coverage.machineWindowEnd) < Date.parse(lastSyncAt)) return false;
   return !confirmedCursor(records, coverage).unknownKey &&
     records.some(row => Date.parse(row.timestamp) === Date.parse(lastSyncAt) &&
@@ -337,7 +341,7 @@ async function correctEarlierUploads(config: Config, records: RawRecord[], machi
       .filter(({ start, end }) => times.has(start) || times.has(end));
     if (!machineWindowEnd || !uploads.length) continue;
     const pieces = detailPieces(dedupe(records.filter(row => uploads.some(({ start, end, subagents }) =>
-      row.timestamp >= start && row.timestamp <= end && (subagents || !row.subagentFile)))));
+      row.timestamp >= start && row.timestamp <= end && (subagents || !row.file?.isSubagent)))));
     try {
       corrected += await postMissingDetail(config.apiBase, config.token, { machineId: id, pieces, windowEnd: machineWindowEnd });
     } catch {
@@ -353,6 +357,7 @@ async function syncAccount(
   config: Config,
   logs: LogRead,
   options: SyncOptions,
+  isSecondPart = false,
 ): Promise<SyncResult> {
   const { apiBase, token } = config;
   const checkpoint = config.lastSyncAt && new Date(config.lastSyncAt).toISOString();
@@ -360,7 +365,8 @@ async function syncAccount(
   // A prior request may have committed after a lost response, or used
   // --token without changing the local checkpoint. Always check the server.
   let machineId = getMachineId(false, Boolean(checkpoint));
-  let coverage = await getCoverage(apiBase, token, machineId);
+  let coverage = await getCoverage(apiBase, token, machineId, { others: true });
+  const { otherComputers } = coverage;
   const complete = logs.partial && !recentFilesAreEnough(logs.records, config, coverage)
     ? await readLogs(resolveClaudeDir()) : logs;
   const { partial, records } = complete;
@@ -430,8 +436,22 @@ async function syncAccount(
 
   // Only the upload leaves future records out. The checks above need them to
   // recognize an earlier upload when this computer's clock is now too slow.
-  const { held, uploadable } = uploadableRecords(complete, latestUploadTime(Date.now(), coverage.serverNow));
-  let selected = recordsAfterProbe(uploadable, config, coverage);
+  const { held, uploadable: ready } = uploadableRecords(complete, latestUploadTime(Date.now(), coverage.serverNow));
+  const { copiedAt, uploaded: elsewhere } = uploadedElsewhere(records, otherComputers);
+  let uploadable = ready;
+  let selected = recordsAfterProbe(uploadable, config, coverage, elsewhere);
+  const copied = recordsAfterProbe(uploadable, config, coverage).length - selected.length;
+  if (copied > 0) {
+    console.log(`left out ${copied} ${copied === 1 ? "message" : "messages"} that another computer of yours already uploaded`);
+  }
+  // What the other computer had not uploaded when its logs were copied is still in its logs too. It
+  // goes up on its own, so that the other computer finds exactly these messages and leaves them out.
+  const isBeforeCopy = (row: RawRecord) => Date.parse(row.timestamp) <= copiedAt;
+  const hasSecondPart = !isSecondPart && selected.some(isBeforeCopy) && !selected.every(isBeforeCopy);
+  if (hasSecondPart) {
+    uploadable = ready.filter(isBeforeCopy);
+    selected = recordsAfterProbe(uploadable, config, coverage, elsewhere);
+  }
   if (options.since) {
     const cutoff = parseSince(options.since);
     const inRange = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
@@ -476,7 +496,7 @@ async function syncAccount(
       config.lastSyncMessageId = confirmed.lastSyncMessageId;
       if (!options.token) await saveProgress(config);
     }
-    selected = pendingRecords(uploadable, config);
+    selected = pendingRecords(uploadable, config, elsewhere);
     if (options.since) {
       const cutoff = parseSince(options.since);
       selected = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
@@ -489,18 +509,18 @@ async function syncAccount(
   }
 
   if (!result.accepted) throw new Error("server did not accept the upload");
-  if (!options.token) {
-    const now = new Date().toISOString();
-    await saveProgress({
-      ...config,
-      ...latestWatermark(selected),
-      consentAcceptedAt: config.consentAcceptedAt ?? now,
-      lastUploadAt: now,
-    });
-  }
+  const now = new Date().toISOString();
+  const progress: Config = {
+    ...config,
+    ...latestWatermark(selected),
+    consentAcceptedAt: config.consentAcceptedAt ?? now,
+    lastUploadAt: now,
+  };
+  if (!options.token) await saveProgress(progress);
   console.log(chalk.green(result.duplicate
     ? "already synced; duplicate upload ignored"
     : `synced ${result.newRecords} day-buckets (${result.messageCount} messages)`));
+  if (hasSecondPart) return syncAccount(progress, complete, options, true);
   if (held) printSomeUsageWaits();
   console.log(chalk.bold("\nprofile:"), chalk.hex("#d97757")(`${apiBase}/dashboard`));
   return { uploaded: true, plan: coverage.plan, arena: coverage.arena };

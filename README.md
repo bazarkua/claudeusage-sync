@@ -148,7 +148,10 @@ npx claudeusage-sync
 
 Browser approval starts the sync. The terminal does not ask for a second confirmation.
 Run the same command on a second machine and approve it with the same account.
-The CLI checks each machine separately. Previously accepted time windows stay closed,
+The CLI checks each machine separately. When the logs of one computer were copied to another,
+for example to a new one, the server tells the CLI when the other computers' uploaded days started
+and ended and how many messages they had. The CLI finds these days in the logs and leaves them out,
+so they count once. Nothing more is sent for this. Previously accepted time windows stay closed,
 so updates do not backfill older subagent records into those windows.
 Records dated in the future, which a wrong computer clock can write, are skipped with
 a warning. They upload once their date has passed.

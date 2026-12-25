@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { streamFile, transcriptFiles, type RawRecord } from "./jsonl.js";
+import { streamFile, transcriptFiles, type LogFile, type RawRecord } from "./jsonl.js";
 
 const MINUTE = 60_000;
 // The longest time we hold usage back. We saw a response appear up to 88 seconds
@@ -36,14 +36,14 @@ export async function readLogs(rootDir: string, changedSince?: number): Promise<
   let completeUntil = startedAt - REQUEST_WRITE_DELAY_MS;
   const records: RawRecord[] = [];
   for await (const path of transcriptFiles(rootDir)) {
-    const { mtimeMs } = await stat(path);
+    const { ctimeMs, mtimeMs } = await stat(path);
     if (changedSince !== undefined && mtimeMs < changedSince) continue;
     // <rootDir>/<project>/<session>.jsonl is a main file. Subagent files are deeper.
-    const isMainFile = resolve(path, "../..") === resolve(rootDir);
+    const file: LogFile = { changedAt: ctimeMs, isSubagent: resolve(path, "../..") !== resolve(rootDir) };
     const mayGrow = mtimeMs > startedAt - LONGEST_RESPONSE_MS;
     const onOpenRequest = (time: number) => { completeUntil = Math.min(completeUntil, time - 1); };
     for await (const record of streamFile(path, mayGrow ? onOpenRequest : undefined)) {
-      if (!isMainFile) record.subagentFile = true;
+      record.file = file;
       records.push(record);
     }
   }

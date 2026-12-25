@@ -21,6 +21,11 @@ const ingestResponseSchema = z.object({
 
 export type IngestResult = z.infer<typeof ingestResponseSchema>;
 
+const isoTime = z.string().transform(value => new Date(value).toISOString());
+// One day of an upload: the times of its first and last message, and how many messages it had.
+const uploadedDaySchema = z.object({ end: isoTime, messages: z.number(), start: isoTime });
+export type UploadedDay = z.infer<typeof uploadedDaySchema>;
+
 const coverageResponseSchema = z.object({
   accountWindowEnd: z.string().nullable(),
   hasData: z.boolean(),
@@ -34,6 +39,9 @@ const coverageResponseSchema = z.object({
   // new, and how many offers wait for an answer. Older servers do not send it. An upload never fails
   // because of it, so the server may change it later.
   arena: z.object({ live: z.array(z.string()), news: z.number(), offers: z.number() }).optional().catch(undefined),
+  // What the other computers of this account uploaded since the last upload of this one: a list of
+  // days for each of them, the oldest first. Older servers don't send it.
+  otherComputers: z.array(z.array(uploadedDaySchema)).default([]),
   // Uploads that came without price detail, from versions before 0.5.0. Versions
   // before 0.4.3 also left out the files of subagents. Older servers don't send this.
   uploadsWithoutDetail: z.array(z.object({ end: z.string(), start: z.string(), subagents: z.boolean() })).optional(),
@@ -171,10 +179,10 @@ export async function getCoverage(
   apiBase: string,
   token: string,
   machineId: string,
-  limitMs = ANSWER_LIMIT_MS,
+  { limitMs = ANSWER_LIMIT_MS, others = false } = {},
 ): Promise<Coverage> {
   const response = await fetch(
-    `${apiBase}/api/coverage?machineId=${encodeURIComponent(machineId)}&detail`,
+    `${apiBase}/api/coverage?machineId=${encodeURIComponent(machineId)}&detail${others ? "&others" : ""}`,
     {
       headers: { authorization: `Bearer ${token}` },
       method: "GET",

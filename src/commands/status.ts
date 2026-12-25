@@ -100,7 +100,7 @@ async function askServer(config: Config): Promise<Account> {
     return { signIn: "unknown", blocked: (error as Error).message };
   }
   try {
-    return { signIn: "ok", plan: (await getCoverage(config.apiBase, config.token, machineId, SERVER_LIMIT_MS)).plan };
+    return { signIn: "ok", plan: (await getCoverage(config.apiBase, config.token, machineId, { limitMs: SERVER_LIMIT_MS })).plan };
   } catch (error) {
     if (error instanceof NeedsReauth) return { signIn: "rejected" };
     const problem = isOffline(error) ? "no connection to the site"
