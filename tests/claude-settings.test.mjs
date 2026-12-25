@@ -20,8 +20,8 @@ const originals = {
   "hooks of the member, Windows line ends": JSON.stringify({
     env: { A: "1" }, hooks: { SessionEnd: [{ hooks: [other] }], Stop: [{ matcher: "", hooks: [other] }] }, cleanupPeriodDays: 90,
   }, null, 4).replaceAll("\n", "\r\n") + "\r\n",
-  // A list on one line, a number with more digits than JavaScript keeps, a key that is there twice, and an empty list.
-  "an unusual look": '{\n  "allow": ["a", "b"], "id": 12345678901234567890,\n  "id": 12345678901234567891,\n  "hooks": {"SessionEnd": [ ], "Stop":[]}}',
+  // A list on one line, a number with more digits than JavaScript keeps, keys that are there twice, and an empty list.
+  "an unusual look": '{\n  "allow": ["a", "b"], "id": 12345678901234567890,\n  "id": 12345678901234567891,\n  "hooks": {},\n  "hooks": {"SessionEnd": [ ], "Stop":[]}}',
   "one line": '{"model":"opus"}',
   "nothing": "{}",
 };

@@ -34,6 +34,8 @@ const cases = [
     [...uploaded, day("07T08", "07T20", 9)], ["own-07T14"]],
   ["usage from before the copy on the same day stays when the other files hold the whole upload",
     [...copy("07T12"), ...session("own", "06T10", "06T10")], uploaded, ["own-06T10"]],
+  ["when nobody can tell whose message it is, only the copied day is left out and not the whole session",
+    [...copy("07T12"), ...session("own", "08T09", "05T15", "06T10")], uploaded, ["own-05T15"]],
   ["a single copied session is left out, and the rest of the day is not",
     [...session("second", "07T12", "06T09", "06T11"), ...session("own", "06T10", "06T07", "06T10")],
     [day("05T08", "05T11", 30), day("06T08", "06T11", 30)], ["own-06T07", "own-06T10"]],
