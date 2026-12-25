@@ -156,7 +156,7 @@ so updates do not backfill older subagent records into those windows.
 Records dated in the future, which a wrong computer clock can write, are skipped with
 a warning. They upload once their date has passed.
 While Claude Code is writing a response, usage after the start of that response waits for the
-next sync, for 10 minutes at most. Otherwise it could be missed.
+next sync, for 30 minutes at most. Otherwise it could be missed.
 
 Versions before 0.5.0 did not report which tokens have their own price. The first sync with
 a newer version sends these counts once for the days whose logs are still on this computer,

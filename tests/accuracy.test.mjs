@@ -38,6 +38,7 @@ const line = (id, timestamp, model = MODEL, stop_reason = "tool_use") => JSON.st
   id, model, stop_reason, usage: { input_tokens: 5, output_tokens: 10, cache_creation_input_tokens: 100,
     cache_creation: { ephemeral_1h_input_tokens: 100 } },
 } }) + "\n";
+const prompt = (timestamp, text) => JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text }] }, timestamp }) + "\n";
 const request = timestamp => JSON.stringify({ type: "user", timestamp }) + "\n";
 
 // A folder with these transcripts, and a server that keeps what it accepted.
@@ -101,13 +102,22 @@ for (const [name, files, messages, text] of [
     request(ago(2 * MINUTE)) + line("b", ago(MINUTE))], 2, /^synced/],
   ["what is newer than an open request waits", [line("a", ago(8 * MINUTE)) + request(ago(5 * MINUTE)),
     request(ago(7 * MINUTE)) + line("b", ago(6 * MINUTE)) + line("c", ago(MINUTE))], 2, /goes up with your next sync/],
-  ["a session that was closed during a response holds back ten minutes at most", [request(ago(30 * MINUTE)),
-    request(ago(21 * MINUTE)) + line("b", ago(20 * MINUTE)) + line("c", ago(5 * MINUTE))], 1, /goes up with your next sync/],
+  ["a session that was closed during a response holds back half an hour at most", [request(ago(50 * MINUTE)),
+    request(ago(41 * MINUTE)) + line("b", ago(40 * MINUTE)) + line("c", ago(20 * MINUTE))], 1, /goes up with your next sync/],
+  ["a response that the member stopped holds nothing back", [request(ago(5 * MINUTE)) + prompt(ago(4 * MINUTE), "[Request interrupted by user]"),
+    request(ago(3 * MINUTE)) + line("b", ago(2 * MINUTE))], 1, /^synced/],
+  ["a session that ended with /exit holds nothing back", [line("a", ago(6 * MINUTE)) +
+    prompt(ago(5 * MINUTE), "<command-name>/exit</command-name>") + prompt(ago(5 * MINUTE), "<local-command-stdout>Bye!</local-command-stdout>"),
+    request(ago(3 * MINUTE)) + line("b", ago(2 * MINUTE))], 2, /^synced/],
+  ["a command that Claude answers is an open request", [prompt(ago(5 * MINUTE), "<command-name>/review</command-name>"),
+    request(ago(3 * MINUTE)) + line("b", ago(2 * MINUTE))], 0, /can't be uploaded yet/],
+  ["a log without stop reasons holds back ten minutes at most", [request(ago(40 * MINUTE)) + line("a", ago(30 * MINUTE), MODEL, null),
+    request(ago(21 * MINUTE)) + line("b", ago(20 * MINUTE)) + line("c", ago(5 * MINUTE))], 2, /goes up with your next sync/],
   ["a file with responses but no known requests holds back ten minutes too", [line("a", ago(20 * MINUTE)),
     line("b", ago(5 * MINUTE))], 1, /goes up with your next sync/],
   ["a new member whose only usage has to wait is told so", [request(ago(4 * MINUTE)) + line("a", ago(3 * MINUTE), MODEL, null),
     request(ago(2 * MINUTE)) + line("b", ago(MINUTE))],
-    0, /can't be uploaded yet.*in 10 minutes/],
+    0, /can't be uploaded yet.*in 30 minutes/],
   ["a failed request is not usage", [line("a", ago(HOUR), "<synthetic>")], 0, /no new Claude Code usage/],
 ]) {
   test(name, async t => {

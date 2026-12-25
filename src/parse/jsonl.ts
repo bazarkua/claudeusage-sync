@@ -157,30 +157,40 @@ function parseLine(line: string): unknown {
 
 const USAGE = '"usage"';
 const USER_LINE = '"type":"user"';
+// Claude Code writes this as a line of the user when they stop a response.
+const STOPPED_LINE = '"text":"[Request interrupted by user';
+// A command such as /exit is a line of the user too, with its output in another one. No response follows
+// the output. After a command without output, such as one of the member's own, Claude responds.
+const COMMAND_LINE = /<command-name>|<local-command-caveat>/;
+const COMMAND_OUTPUT = "<local-command-stdout>";
 
 // The usage records of one transcript. Claude Code writes a prompt or a tool result
 // at once, but the response only when it is complete, with an earlier time in it.
 // So when the file ends with a request, onOpenRequest gets the time of that request:
-// a response with any later time can still be added. When we can't tell, because
-// the file has responses but no requests that we recognize, it gets -Infinity.
-export async function* streamFile(filePath: string, onOpenRequest?: (time: number) => void): AsyncGenerator<RawRecord> {
+// a response with any later time can still be added. isSure is false when we can't tell,
+// because the file has no requests that we recognize or no stop reasons.
+export async function* streamFile(filePath: string, onOpenRequest?: (time: number, isSure: boolean) => void): AsyncGenerator<RawRecord> {
   let openRequest: string | undefined;
   let foundRecord = false;
   let foundRequest = false;
+  let foundStop = false;
   for await (const line of linesWith(onOpenRequest ? [USAGE, USER_LINE] : [USAGE], filePath)) {
     const record = line.includes(USAGE) ? extract(parseLine(line)) : null;
     if (record) yield record;
     const isRequest = !record && line.includes(USER_LINE);
     foundRecord ||= record !== null;
     foundRequest ||= isRequest;
+    foundStop ||= Boolean(record?.stopReason);
+    const isClosed = isRequest && (line.includes(STOPPED_LINE) ||
+      (line.includes(COMMAND_OUTPUT) && COMMAND_LINE.test(openRequest ?? "")));
     // A response without a stop reason is not complete either.
-    if (record?.stopReason) openRequest = undefined;
+    if (record?.stopReason || isClosed) openRequest = undefined;
     else if (record || isRequest) openRequest ??= line;
   }
   if (openRequest || (foundRecord && !foundRequest)) {
     const request = openRequest && parseLine(openRequest);
     const time = isObject(request) ? validIso(stringField(request.timestamp)) : null;
-    onOpenRequest?.(time ? Date.parse(time) : -Infinity);
+    onOpenRequest?.(time ? Date.parse(time) : -Infinity, Boolean(time) && foundRequest && (foundStop || !foundRecord));
   }
 }
 

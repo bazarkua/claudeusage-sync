@@ -237,7 +237,7 @@ test("status tells an upload apart from the newest message and sees what still w
   await writeFile(newLog, computer.usage("failed", -0.5).replace('"input_tokens":3', '"input_tokens":0'));
   assert.match(await status(), /On this computer +no newer usage\n/);
   await writeFile(newLog, computer.usage("two", 0));
-  assert.match(await status(), /only usage from the last 10 minutes waits for the next upload\n[^]*\nNothing to do/);
+  assert.match(await status(), /only usage from the last 30 minutes waits for the next upload\n[^]*\nNothing to do/);
   await writeFile(newLog, computer.usage("two", -0.5));
   await rm(computer.files.settings);
   computer.server.closeAllConnections();
