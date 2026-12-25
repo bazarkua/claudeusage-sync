@@ -2,6 +2,7 @@
 // That file also holds the member's own permissions and hooks, so anything unexpected in it stops
 // the change before a single byte is written.
 import { isUtf8 } from "node:buffer";
+import { existsSync } from "node:fs";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -145,6 +146,10 @@ export async function removeHooks(dir: string): Promise<void> {
 
 // Throws the reason when the settings could not take our hooks. Writes nothing.
 export async function checkSettings(dir: string): Promise<void> {
+  if (!existsSync(dir)) {
+    throw new Error(`There is no folder ${dir}. Start Claude Code once on this computer. If it keeps its files in ` +
+      "another folder, set CLAUDE_CONFIG_DIR to that folder.");
+  }
   insertHooks((await readSettings(dir)).text, settingsFile(dir));
 }
 

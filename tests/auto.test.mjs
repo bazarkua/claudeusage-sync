@@ -147,6 +147,14 @@ test("a live battle makes the next upload due after an hour, and a sync by hand 
   assert.equal(await hoursToNext(), 6);
 });
 
+test("without a Claude Code folder, auto on says what to do and saves nothing", async (t) => {
+  const { claude, files } = await linkedComputer(t);
+  await rm(claude, { recursive: true });
+  await rm(files.state);
+  await assert.rejects(turnAutoOn(), /There is no folder .*claude\. Start Claude Code once/);
+  assert.equal(await exists(files.state), false);
+});
+
 test("a hook without Node or without our files does not fail", { skip: process.platform === "win32" }, async (t) => {
   const computer = await linkedComputer(t);
   await endSession(computer, "/nowhere");
