@@ -10,11 +10,13 @@ import { isDeepStrictEqual } from "node:util";
 import { configDir } from "../auth/config.js";
 import { replaceFile } from "../files.js";
 import { resolveClaudeDir } from "../parse/paths.js";
+import { addEntry, removeEntry } from "./json-text.js";
 
 type JsonObject = Record<string, unknown>;
 
 const isObject = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+const NO_SETTINGS = "{}\n";
 const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
 export const claudeDir = () => dirname(resolveClaudeDir());
@@ -54,43 +56,47 @@ const ourHooks = () => ({
 const isOurs = (hook: unknown) =>
   isObject(hook) && Array.isArray(hook.args) && hook.args.includes(hookAddress());
 
-function withoutOurs(groups: unknown[]): unknown[] {
-  return groups.flatMap((group) => {
-    if (!isObject(group) || !Array.isArray(group.hooks) || !group.hooks.some(isOurs)) return [group];
-    const others = group.hooks.filter((hook) => !isOurs(hook));
-    return others.length ? [{ ...group, hooks: others }] : [];
-  });
-}
-
-function insertHooks(settings: JsonObject, path: string): void {
-  for (const [event, group] of Object.entries(ourHooks())) {
-    const hooks = settings.hooks ?? {};
-    if (!isObject(hooks)) throw new Error(`"hooks" in ${path} is not an object.`);
-    const groups = hooks[event] ?? [];
-    if (!Array.isArray(groups)) throw new Error(`"${event}" in ${path} is not a list.`);
-    // Ours may be there already, maybe written differently by another version. Replace it.
-    settings.hooks = { ...hooks, [event]: [...withoutOurs(groups), group] };
-  }
-}
-
-function takeOutHooks(settings: JsonObject): void {
-  const { hooks } = settings;
-  if (!isObject(hooks)) return;
+// Where the first hook of ours is in the settings: its whole group, or only the hook when the member
+// put others next to it.
+function findOurs(settings: JsonObject): Array<string | number> | undefined {
+  if (!isObject(settings.hooks)) return;
   for (const event of Object.keys(ourHooks())) {
-    const groups = hooks[event];
+    const groups = settings.hooks[event];
     if (!Array.isArray(groups)) continue;
-    const kept = withoutOurs(groups);
-    if (isDeepStrictEqual(kept, groups)) continue;
-    if (kept.length) hooks[event] = kept;
-    else delete hooks[event];
-    if (!Object.keys(hooks).length) delete settings.hooks;
+    for (const [index, group] of groups.entries()) {
+      if (!isObject(group) || !Array.isArray(group.hooks)) continue;
+      const hook = group.hooks.findIndex(isOurs);
+      if (hook >= 0) return ["hooks", event, index, ...(group.hooks.length > 1 ? ["hooks", hook] : [])];
+    }
   }
+}
+
+function takeOutHooks(text: string): string {
+  const path = findOurs(parseSettings(text));
+  return path ? takeOutHooks(removeEntry(text, path)) : text;
+}
+
+function insertHooks(text: string, path: string): string {
+  // Ours may be there already, maybe written differently by another version. Then they are replaced.
+  let result = takeOutHooks(text);
+  for (const [event, group] of Object.entries(ourHooks())) {
+    const { hooks } = parseSettings(result);
+    if (hooks === undefined) {
+      result = addEntry(result, [], "hooks", { [event]: [group] });
+      continue;
+    }
+    if (!isObject(hooks)) throw new Error(`"hooks" in ${path} is not an object.`);
+    const groups = hooks[event];
+    if (groups !== undefined && !Array.isArray(groups)) throw new Error(`"${event}" in ${path} is not a list.`);
+    result = groups ? addEntry(result, ["hooks", event], undefined, group) : addEntry(result, ["hooks"], event, [group]);
+  }
+  return isDeepStrictEqual(parseSettings(result), parseSettings(text)) ? text : result;
 }
 
 // Some Windows editors put a byte order mark first, which JSON.parse does not take.
-const parseSettings = (raw: string): unknown => JSON.parse(raw.replace(/^\uFEFF/, "").trim() || "{}");
+const parseSettings = (text: string): JsonObject => JSON.parse(text.replace(/^\uFEFF/, ""));
 
-type SettingsFile = { settings: JsonObject; raw: string; target: string; mode: number };
+type SettingsFile = { text: string; target: string; mode: number };
 
 async function readSettings(dir: string): Promise<SettingsFile> {
   const path = settingsFile(dir);
@@ -103,43 +109,34 @@ async function readSettings(dir: string): Promise<SettingsFile> {
     if (await lstat(path).then(() => true, () => false)) {
       throw new Error(`${path} links to a file that does not exist.`);
     }
-    return { settings: {}, raw: "", target: path, mode: 0o600 };
+    return { text: NO_SETTINGS, target: path, mode: 0o600 };
   }
   const bytes = await readFile(target);
   // Reading other bytes as UTF-8 replaces them, and writing the file back would make that permanent.
   if (!isUtf8(bytes)) throw new Error(`${path} is not saved as UTF-8 text.`);
   const raw = bytes.toString("utf8");
+  const text = raw.trim() ? raw : NO_SETTINGS;
   let settings: unknown;
   try {
-    settings = parseSettings(raw);
+    settings = parseSettings(text);
   } catch (error) {
     throw new Error(`${path} is not valid JSON.`, { cause: error });
   }
   if (!isObject(settings)) throw new Error(`${path} does not hold a settings object.`);
-  return { settings, raw, target, mode: (await stat(target)).mode & 0o777 };
+  return { text, target, mode: (await stat(target)).mode & 0o777 };
 }
 
-// Keeps the look of the file: its indentation, line ends, last line break and byte order mark.
-function format(settings: JsonObject, raw: string): string {
-  const indent = raw.match(/^[{\uFEFF]*\r?\n([ \t]+)"/)?.[1] ?? "  ";
-  let text = JSON.stringify(settings, null, indent);
-  if (!raw || /\n\s*$/.test(raw)) text += "\n";
-  if (raw.includes("\r\n")) text = text.replaceAll("\n", "\r\n");
-  return raw.startsWith("\uFEFF") ? `\uFEFF${text}` : text;
-}
-
-async function change(dir: string, edit: (settings: JsonObject) => void): Promise<void> {
-  const { settings, raw, target, mode } = await readSettings(dir);
-  const before = structuredClone(settings);
-  edit(settings);
-  if (isDeepStrictEqual(settings, before)) return;
-  await replaceFile(target, format(settings, raw), mode).catch((error: NodeJS.ErrnoException) => {
+async function change(dir: string, edit: (text: string) => string): Promise<void> {
+  const { text, target, mode } = await readSettings(dir);
+  const changed = edit(text);
+  if (changed === text) return;
+  await replaceFile(target, changed, mode).catch((error: NodeJS.ErrnoException) => {
     throw new Error(`Cannot change ${settingsFile(dir)} (${error.code ?? error.message}).`, { cause: error });
   });
 }
 
 export async function addHooks(dir: string): Promise<void> {
-  await change(dir, (settings) => insertHooks(settings, settingsFile(dir)));
+  await change(dir, (text) => insertHooks(text, settingsFile(dir)));
 }
 
 export async function removeHooks(dir: string): Promise<void> {
@@ -148,19 +145,13 @@ export async function removeHooks(dir: string): Promise<void> {
 
 // Throws the reason when the settings could not take our hooks. Writes nothing.
 export async function checkSettings(dir: string): Promise<void> {
-  insertHooks((await readSettings(dir)).settings, settingsFile(dir));
+  insertHooks((await readSettings(dir)).text, settingsFile(dir));
 }
 
 // Whether a hook of ours is really in the settings now, whatever we saved about it. One is enough:
 // a member can take out the other by hand, and the one that is left still uploads.
 export async function hasHooks(dir: string): Promise<boolean> {
-  const { settings } = await readSettings(dir);
-  const { hooks } = settings;
-  return isObject(hooks) && Object.keys(ourHooks()).some((event) => {
-    const groups = hooks[event];
-    return Array.isArray(groups) &&
-      groups.some((group) => isObject(group) && Array.isArray(group.hooks) && group.hooks.some(isOurs));
-  });
+  return findOurs(parseSettings((await readSettings(dir)).text)) !== undefined;
 }
 
 // Where a company puts settings that a member cannot change:
