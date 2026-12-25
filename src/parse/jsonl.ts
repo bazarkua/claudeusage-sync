@@ -194,8 +194,17 @@ export async function* streamFile(filePath: string, onOpenRequest?: (time: numbe
   }
 }
 
+// Most sessions have no folder for subagents, and Claude Code can delete a folder while we read. Every
+// other problem stops the sync. When newer usage from other folders goes up, the usage in a folder that
+// we could not read is never sent.
+function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+  if (error.code === "ENOENT") return undefined;
+  throw new Error("Cannot read all Claude Code logs. Give your user access to this folder and " +
+    `run the same command again. ${error.message}`, { cause: error });
+}
+
 async function* subagentFiles(directory: string): AsyncGenerator<string> {
-  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  const entries = await readdir(directory, { withFileTypes: true }).catch(ignoreMissing) ?? [];
   for (const entry of entries) {
     const path = join(directory, entry.name);
     if (entry.isDirectory()) {
@@ -207,12 +216,12 @@ async function* subagentFiles(directory: string): AsyncGenerator<string> {
 }
 
 export async function* transcriptFiles(rootDir: string): AsyncGenerator<string> {
-  if (!(await lstat(rootDir).catch(() => null))?.isDirectory()) return;
-  const projects = await readdir(rootDir, { withFileTypes: true }).catch(() => []);
+  if (!(await lstat(rootDir).catch(ignoreMissing))?.isDirectory()) return;
+  const projects = await readdir(rootDir, { withFileTypes: true }).catch(ignoreMissing) ?? [];
   for (const project of projects) {
     if (!project.isDirectory()) continue;
     const dir = join(rootDir, project.name);
-    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const entries = await readdir(dir, { withFileTypes: true }).catch(ignoreMissing) ?? [];
     for (const entry of entries) {
       if (entry.isFile() && entry.name.endsWith(".jsonl")) {
         yield join(dir, entry.name);
@@ -220,7 +229,7 @@ export async function* transcriptFiles(rootDir: string): AsyncGenerator<string> 
         // Claude Code keeps agent transcripts under <session>/subagents.
         // Other session artifacts can contain tool output and are skipped.
         const agents = join(dir, entry.name, "subagents");
-        if ((await lstat(agents).catch(() => null))?.isDirectory()) {
+        if ((await lstat(agents).catch(ignoreMissing))?.isDirectory()) {
           yield* subagentFiles(agents);
         }
       }

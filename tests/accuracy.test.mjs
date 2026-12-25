@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -129,6 +129,16 @@ for (const [name, files, messages, text] of [
     assert.match(printed.at(-1), text);
   });
 }
+
+test("a folder that can't be read stops the sync, so that its usage is not skipped", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async t => {
+  const { project, sum } = await computer(t, { "a.jsonl": line("a", ago(HOUR)), "../locked/b.jsonl": line("b", ago(2 * HOUR)) });
+  const locked = join(project, "../locked");
+  await chmod(locked, 0o000);
+  await assert.rejects(runSync({}), /Cannot read all Claude Code logs.*permission denied.*locked/);
+  await chmod(locked, 0o700);
+  await runSync({});
+  assert.equal(sum("messageCount"), 2);
+});
 
 // The old file holds a message that is newer than the file's last change. That
 // can't happen for real; here it shows whether the file was read.
