@@ -33,6 +33,9 @@ export type AutoState = {
   answer?: "yes" | "no";
   // The Claude Code folder whose settings hold our hooks.
   claudeDir?: string;
+  // The account that gets the usage of this folder. Versions before 0.6.2 did not save it. Empty: another
+  // account signed in, and nobody knows whose the folder was.
+  userId?: string;
   // The Node that ran `auto on`, for sessions whose own Node is too old.
   node?: string;
   lastRun?: { at: string; result: RunResult; detail?: string };

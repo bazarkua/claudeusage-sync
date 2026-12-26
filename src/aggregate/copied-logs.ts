@@ -1,6 +1,7 @@
 import type { UploadedDay } from "../api/ingest-client.js";
 import { dedupe, recordWatermarkKey } from "../parse/dedupe.js";
 import type { RawRecord } from "../parse/jsonl.js";
+import { byFolder } from "./log-folders.js";
 
 // A copy can lack some messages of a day, for example when a log was deleted by hand.
 const NEARLY_ALL = 0.9;
@@ -25,6 +26,15 @@ export function hasCopiedLogs(records: RawRecord[], computers: UploadedDay[][]):
 // Time: O(D * M) for D uploaded days that are here and M messages. A copy of 30 days of heavy use has
 // about 200 and 100,000 of them, which takes 0.3 seconds. Reading such logs takes several.
 export function uploadedElsewhere(records: RawRecord[], computers: UploadedDay[][]): { copiedAt: number; uploaded: Set<string> } {
+  // Each upload holds the usage of one log folder, so each folder here is compared on its own.
+  const found = byFolder(records).map(rows => copiedMessages(rows, computers));
+  return {
+    copiedAt: Math.min(Infinity, ...found.map(({ copiedAt }) => copiedAt)),
+    uploaded: new Set(found.flatMap(({ uploaded }) => [...uploaded])),
+  };
+}
+
+function copiedMessages(records: RawRecord[], computers: UploadedDay[][]): { copiedAt: number; uploaded: Set<string> } {
   const uploaded = new Set<string>();
   let copiedAt = Infinity;
   if (!hasCopiedLogs(records, computers)) return { copiedAt, uploaded };

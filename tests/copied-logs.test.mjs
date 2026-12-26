@@ -32,6 +32,8 @@ const cases = [
   ["a copy made during a day has only what was there by then",
     [...copy("07T12"), ...session("third", "07T12", "07T08", "07T11"), ...session("own", "07T15", "07T14")],
     [...uploaded, day("07T08", "07T20", 9)], ["own-07T14"]],
+  ["a second log folder that is no copy keeps its usage from the same time",
+    [...copy("07T12"), ...session("own", "08T09", "06T10").map(row => ({ ...row, file: { ...row.file, folder: "work" } }))], uploaded, ["own-06T10"]],
   ["usage from before the copy on the same day stays when the other files hold the whole upload",
     [...copy("07T12"), ...session("own", "06T10", "06T10")], uploaded, ["own-06T10"]],
   ["when nobody can tell whose message it is, only the copied day is left out and not the whole session",

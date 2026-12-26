@@ -3,7 +3,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -11,8 +11,9 @@ import { promisify } from "node:util";
 
 import { installedVersion, removeApp } from "../dist/auto/app-copy.js";
 import { isDue, runGap } from "../dist/auto/schedule.js";
+import { isForOtherAccount } from "../dist/auto/state.js";
 import { readConfig, writeConfig } from "../dist/auth/config.js";
-import { turnAutoOn } from "../dist/commands/auto.js";
+import { pausedLine, turnAutoOn } from "../dist/commands/auto.js";
 import { runUnlink } from "../dist/commands/unlink.js";
 
 const HOUR = 3_600_000;
@@ -54,7 +55,7 @@ async function linkedComputer(t, { coverage, ingest } = {}) {
   const root = await mkdtemp(join(tmpdir(), "auto-home-"));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   const claude = join(root, "claude");
-  process.env.CLAUDEUSAGE_CONFIG_DIR = root;
+  for (const name of ["CLAUDEUSAGE_CONFIG_DIR", "HOME", "USERPROFILE"]) process.env[name] = root;
   process.env.CLAUDE_CONFIG_DIR = claude;
   await mkdir(join(claude, "projects", "demo"), { recursive: true });
   const usage = (id, hours) => JSON.stringify({ timestamp: at(hours), messageId: id, model: "claude-sonnet-4-6", usage: { input_tokens: 3 } });
@@ -224,7 +225,8 @@ test("unlink during a background run is final", async (t) => {
   await runUnlink();
   release([200, { accepted: true, messageCount: 1, newRecords: 1, updatedAt: at(0), userId: "test" }]);
   await wait(1_000);
-  assert.deepEqual(await Promise.all([computer.files.config, computer.files.state].map(exists)), [false, false]);
+  const folders = join(computer.files.config, "..", "log-folders.json");
+  assert.deepEqual(await Promise.all([computer.files.config, computer.files.state, folders].map(exists)), [false, false, false]);
   assert.deepEqual(JSON.parse(await readFile(computer.files.settings, "utf8")), {});
 });
 
@@ -266,6 +268,89 @@ test("status tells an upload apart from the newest message and sees what still w
   const offline = await status();
   assert.match(offline, /newer usage waits for upload\nAuto upload +off\nPlan +could not check \(no connection to the site\)\n\nRun npx claudeusage-sync\. /);
   assert.doesNotMatch(offline, /cu_live_/);
+});
+
+test("a second log folder has older usage that waits, and the hooks stay in the first one", async (t) => {
+  const computer = await linkedComputer(t);
+  process.env.CLAUDEUSAGE_API = computer.apiBase;
+  t.after(() => { delete process.env.CLAUDEUSAGE_API; });
+  const run = async (...args) => (await promisify(execFile)(process.execPath, [CLI, ...args])).stdout;
+  await run();
+  const second = process.env.CLAUDE_CONFIG_DIR = join(computer.claude, "..", "second");
+  await mkdir(join(second, "projects", "demo"), { recursive: true });
+  await writeFile(join(second, "projects", "demo", "b.jsonl"), computer.usage("two", -30));
+  assert.match(await run("status"), /newer usage waits for upload\nAuto upload +on, /);
+  // A sync by hand replaces the older copy that the hooks start.
+  const copy = join(computer.files.config, "..", "app", "package.json");
+  await writeFile(copy, JSON.stringify({ ...JSON.parse(await readFile(copy, "utf8")), version: "0.6.0" }));
+  assert.match(await run(), /auto upload now runs version/);
+  assert.equal(await exists(join(second, "settings.json")), false);
+});
+
+test("auto upload belongs to the account that turned it on", async (t) => {
+  let ingest;
+  const computer = await linkedComputer(t, { ingest: () => ingest?.() });
+  process.env.CLAUDEUSAGE_API = computer.apiBase;
+  t.after(() => { delete process.env.CLAUDEUSAGE_API; });
+  const run = async (...args) => (await promisify(execFile)(process.execPath, [CLI, ...args])).stdout;
+  const first = { ...await readConfig(), userId: "first" };
+  await writeConfig(first);
+  await run("auto", "on");
+  // Another account signs in, for example with an older version, which does not pause.
+  await writeConfig({ ...first, token: `cu_live_${"2".repeat(48)}`, userId: "second" });
+  await endSession(computer);
+  assert.equal((await finished(computer)).paused, "sign-in");
+  assert.equal(computer.uploads.length, 0);
+  // Its sync of another log folder does not change that.
+  const second = process.env.CLAUDE_CONFIG_DIR = join(computer.claude, "..", "second");
+  await mkdir(join(second, "projects", "demo"), { recursive: true });
+  await writeFile(join(second, "projects", "demo", "b.jsonl"), computer.usage("two", -2));
+  assert.match(await run(), /Auto upload is paused\. It starts again when you sync .*claude by hand: CLAUDE_CONFIG_DIR=/);
+  assert.match(await run("status"), /Auto upload is paused\. It starts again when you sync/);
+  const paused = await computer.readState();
+  // Versions before 0.6.2 did not save the account, so nobody knows whose the folder with the hooks is.
+  // It pauses before the upload, which can fail.
+  await writeFile(computer.files.state, JSON.stringify({ ...paused, paused: undefined, userId: undefined }));
+  ingest = () => [502, {}];
+  await assert.rejects(run(), /ingest failed/);
+  assert.equal((await computer.readState()).paused, "sign-in");
+  ingest = undefined;
+  await run();
+  assert.equal((await computer.readState()).paused, "sign-in");
+  // A sync by hand of the folder with the hooks is a yes, and so is `auto on`.
+  process.env.CLAUDE_CONFIG_DIR = computer.claude;
+  for (const args of [[], ["auto", "on"]]) {
+    await writeFile(computer.files.state, JSON.stringify(paused));
+    await run(...args);
+    const state = await computer.readState();
+    assert.deepEqual([paused.paused, state.paused, state.userId], ["sign-in", undefined, "second"]);
+  }
+  // Another account signs in while this folder uploads.
+  await writeFile(join(computer.claude, "projects", "demo", "c.jsonl"), computer.usage("three", -0.6));
+  ingest = async () => {
+    await writeConfig(first);
+    return [200, { accepted: true, messageCount: 1, newRecords: 1, updatedAt: at(0), userId: "test" }];
+  };
+  await run();
+  const { paused: reason, userId } = await computer.readState();
+  assert.deepEqual([reason, userId], ["sign-in", "second"]);
+});
+
+test("the text about the pause names the folder when a plain command would sync another one", () => {
+  const usual = join(homedir(), ".claude");
+  const command = (dir, current) => {
+    if (current) process.env.CLAUDE_CONFIG_DIR = current;
+    else delete process.env.CLAUDE_CONFIG_DIR;
+    return pausedLine("sign-in", dir).split(" by hand: ")[1];
+  };
+  assert.deepEqual([command(usual), command(usual, "/work"), command("/work")],
+    ["npx claudeusage-sync", `CLAUDE_CONFIG_DIR="${usual}" npx claudeusage-sync`, 'CLAUDE_CONFIG_DIR="/work" npx claudeusage-sync']);
+});
+
+test("auto upload stops only when both accounts are known and differ", () => {
+  // The account in auto.json, then the one that is signed in.
+  const accounts = [[undefined, "b"], ["a", undefined], ["a", "a"], ["a", "b"], ["", "b"]];
+  assert.deepEqual(accounts.map(([userId, now]) => isForOtherAccount({ userId }, { userId: now })), [false, false, false, true, true]);
 });
 
 test("a sync does not turn auto upload on again after a no", async (t) => {

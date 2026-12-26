@@ -4,15 +4,16 @@ import { stat } from "node:fs/promises";
 import { getCoverage, isOffline, NeedsReauth, RateLimited, type Coverage } from "../api/ingest-client.js";
 import { configFile, readConfig, type Config } from "../auth/config.js";
 import { getMachineId } from "../auth/machine.js";
+import { readSyncedFolders } from "../auth/synced-folders.js";
 import { installedVersion } from "../auto/app-copy.js";
-import { appFolder, claudeDir, hasHooks, hooksSwitchedOffIn, settingsFile } from "../auto/claude-settings.js";
+import { appFolder, hasHooks, hooksSwitchedOffIn, settingsFile } from "../auto/claude-settings.js";
 import type { AutoState, RunResult } from "../auto/schedule.js";
 import { readAutoState } from "../auto/state.js";
 import { recordWatermarkKey } from "../parse/dedupe.js";
 import { streamFile, transcriptFiles } from "../parse/jsonl.js";
-import { resolveClaudeDir } from "../parse/paths.js";
+import { existingFolders, resolveClaudeDir } from "../parse/paths.js";
 import { MAX_HELD_MINUTES } from "../parse/read-logs.js";
-import { hooksOffWarning, pausedLine } from "./auto.js";
+import { hooksFolder, hooksOffWarning, pausedLine } from "./auto.js";
 
 const SERVER_LIMIT_MS = 5_000;
 // Sessions end and hooks run several times in two days. Later than that, something is wrong.
@@ -21,7 +22,7 @@ const LATE_AFTER_MS = 48 * 60 * 60_000;
 const RUN_TEXT: Record<RunResult, string> = {
   "uploaded": "uploaded new usage",
   "nothing-new": "found nothing new",
-  "sign-in": "stopped, this computer needs a new sign-in",
+  "sign-in": "stopped until the next sync by hand",
   "plan": "stopped, syncing needs an active trial or plan",
   "offline": "could not reach the site, tries again after an hour",
   "busy": "the site asked to wait, tries again later",
@@ -53,13 +54,23 @@ const WAITING_TEXT: Record<Waiting, string> = {
 // What this computer has that is newer than the last uploaded message. A log file that did not
 // change since then cannot hold any, so only the few changed files are opened, newest first, until
 // a record shows up that the last sync should have taken.
-async function findWaitingUsage(checkpoint: string | undefined): Promise<Waiting> {
+async function findWaitingUsage(config: Config): Promise<Waiting> {
+  const synced = await readSyncedFolders(config);
+  const folders = await existingFolders([resolveClaudeDir(), ...synced.keys()]);
+  // With several folders, each one has its own end. A folder without one can also have older usage that
+  // is not on the site yet.
+  const isOnlyOne = new Set([...folders, ...synced.keys()]).size === 1;
+  const waiting = await Promise.all(folders.map(folder => findWaitingIn(folder, (isOnlyOne ? config.lastSyncAt : synced.get(folder)) ?? undefined)));
+  return (["usage", "last-minutes", "nothing"] as const).find(kind => waiting.includes(kind)) ?? "nothing";
+}
+
+async function findWaitingIn(folder: string, checkpoint: string | undefined): Promise<Waiting> {
   const since = checkpoint ? Date.parse(checkpoint) : 0;
   // A sync can leave a few minutes of usage for the next one. That is no problem to report.
   const delayed = Date.now() - MAX_HELD_MINUTES * 60_000;
   let found: Waiting = "nothing";
   const changed: Array<{ path: string; time: number }> = [];
-  for await (const path of transcriptFiles(resolveClaudeDir())) {
+  for await (const path of transcriptFiles(folder)) {
     // Claude Code can delete an old log between the listing and this question.
     const time = await stat(path).then((file) => file.mtimeMs, () => 0);
     if (time > since) changed.push({ path, time });
@@ -116,10 +127,10 @@ function planText({ plan, problem }: Account): string {
   return `${plan.trial ? "free trial" : "active"}${plan.until ? ` until ${formatTime(plan.until)}` : ""}`;
 }
 
-type AutoUpload = { on: boolean; text: string; problem?: string };
+type AutoUpload = { on: boolean; text: string; paused?: string; problem?: string };
 
 async function checkAutoUpload(state: AutoState): Promise<AutoUpload> {
-  const dir = claudeDir();
+  const dir = await hooksFolder(state);
   let on: boolean;
   try {
     on = await hasHooks(dir);
@@ -135,7 +146,7 @@ async function checkAutoUpload(state: AutoState): Promise<AutoUpload> {
   }
   const switchedOff = await hooksSwitchedOffIn(dir);
   if (switchedOff) return { on, text: "on, but hooks are switched off", problem: hooksOffWarning(switchedOff) };
-  return { on, text: `${state.paused ? "paused" : "on"}, version ${version}` };
+  return { on, text: `${state.paused ? "paused" : "on"}, version ${version}`, paused: state.paused && pausedLine(state.paused, dir) };
 }
 
 function nextStep(config: Config, state: AutoState, account: Account, auto: AutoUpload, waiting: Waiting): string {
@@ -144,9 +155,7 @@ function nextStep(config: Config, state: AutoState, account: Account, auto: Auto
   if (account.plan?.allowed === false) return `Open ${config.apiBase}/billing. New usage uploads again with a trial or plan.`;
   if (auto.problem) return auto.problem;
   // A plan that the server just confirmed counts more than the note from the last run.
-  if (auto.on && (state.paused === "sign-in" || (state.paused && !account.plan))) {
-    return `${pausedLine(state.paused)}${state.paused === "sign-in" ? " Run npx claudeusage-sync" : ""}`;
-  }
+  if (auto.paused && (state.paused === "sign-in" || !account.plan)) return auto.paused;
   if (waiting !== "usage") {
     return config.lastSyncAt ? "Nothing to do. Your usage is on the site."
       : "Nothing from this computer is on the site yet. Use Claude Code, then run npx claudeusage-sync";
@@ -165,7 +174,7 @@ export async function runStatus({ verbose = false }: { verbose?: boolean } = {})
   }
   const state = await readAutoState();
   const [account, auto, waiting] = await Promise.all([
-    askServer(config), checkAutoUpload(state), findWaitingUsage(config.lastSyncAt),
+    askServer(config), checkAutoUpload(state), findWaitingUsage(config),
   ]);
   const { lastRun } = state;
   const rows: Array<[string, string]> = [
@@ -187,7 +196,7 @@ export async function runStatus({ verbose = false }: { verbose?: boolean } = {})
       ["Token", `${config.token.slice(0, 12)}...${config.token.slice(-4)}`],
       ["Server", config.apiBase],
       ["Config", configFile()],
-      ["Claude Code settings", settingsFile(claudeDir())],
+      ["Claude Code settings", settingsFile(await hooksFolder(state))],
       ["Auto upload files", appFolder()],
     );
   }

@@ -26,6 +26,8 @@ export type IngestPayload = {
     >;
     sessionCount: number;
   }>;
+  // Set for usage that is older than the end of the last upload, see log-folders.ts.
+  earlier?: true;
   machineId: string;
   os: "darwin" | "linux" | "win32";
   schema: 1;

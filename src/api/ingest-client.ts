@@ -42,6 +42,8 @@ const coverageResponseSchema = z.object({
   // What the other computers of this account uploaded since the last upload of this one: a list of
   // days for each of them, the oldest first. Older servers don't send it.
   otherComputers: z.array(z.array(uploadedDaySchema)).default([]),
+  // The same for this computer, only when all uploads were asked for.
+  ownUploads: z.array(uploadedDaySchema).optional(),
   // Uploads that came without price detail, from versions before 0.5.0. Versions
   // before 0.4.3 also left out the files of subagents. Older servers don't send
   // this, or don't send the id and the number of messages.
@@ -178,16 +180,16 @@ export async function postMissingDetail(
 // Read-only probe of what the server already has for this account/machine, used to
 // reconcile a possibly-stale local watermark before declaring "nothing to sync".
 // Reuses the NeedsReauth / RateLimited contract so callers funnel a rejected token
-// into the same re-auth path as ingest. The server reads many receipts to answer detail
-// and others, so only a sync asks for them.
+// into the same re-auth path as ingest. The server reads many receipts to answer detail,
+// others (what other computers uploaded since) and allUploads, so only a sync asks for them.
 export async function getCoverage(
   apiBase: string,
   token: string,
   machineId: string,
-  { detail = false, limitMs = ANSWER_LIMIT_MS, others = false } = {},
+  { allUploads = false, detail = false, limitMs = ANSWER_LIMIT_MS, others = false } = {},
 ): Promise<Coverage> {
   const response = await fetch(
-    `${apiBase}/api/coverage?machineId=${encodeURIComponent(machineId)}${detail ? "&detail" : ""}${others ? "&others" : ""}`,
+    `${apiBase}/api/coverage?machineId=${encodeURIComponent(machineId)}${allUploads ? "&allUploads" : ""}${detail ? "&detail" : ""}${others ? "&others" : ""}`,
     {
       headers: { authorization: `Bearer ${token}` },
       method: "GET",

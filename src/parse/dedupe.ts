@@ -16,12 +16,15 @@ export function dedupe(records: Iterable<RawRecord>): RawRecord[] {
     }
   }
 
-  return Array.from(best.values()).sort((a, b) => {
-    const time = a.timestamp.localeCompare(b.timestamp);
-    return time === 0
-      ? recordWatermarkKey(a).localeCompare(recordWatermarkKey(b))
-      : time;
-  });
+  return Array.from(best.values()).sort(compareRecords);
+}
+
+// Time order. Messages of the same millisecond are in the order of their keys, which must be the order
+// that the checkpoint compares them in (splitRecords, latestWatermark). localeCompare has another one.
+export function compareRecords(a: RawRecord, b: RawRecord): number {
+  if (a.timestamp !== b.timestamp) return a.timestamp < b.timestamp ? -1 : 1;
+  const [first, second] = [recordWatermarkKey(a), recordWatermarkKey(b)];
+  return first < second ? -1 : first > second ? 1 : 0;
 }
 
 export function detectOutputTokenUndercount(records: RawRecord[]): boolean {

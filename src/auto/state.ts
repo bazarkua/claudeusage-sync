@@ -2,13 +2,14 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 
-import { configDir } from "../auth/config.js";
+import { configDir, type Config } from "../auth/config.js";
 import { replaceFile } from "../files.js";
 import type { AutoState } from "./schedule.js";
 
 const autoStateSchema: z.ZodType<AutoState> = z.object({
   answer: z.enum(["yes", "no"]).optional(),
   claudeDir: z.string().optional(),
+  userId: z.string().optional(),
   node: z.string().optional(),
   lastRun: z.object({
     at: z.string(),
@@ -32,6 +33,10 @@ export async function readAutoState(): Promise<AutoState> {
     return {};
   }
 }
+
+// Whether the member turned auto upload on with another account than this one.
+export const isForOtherAccount = ({ userId }: AutoState, config: Config | null): boolean =>
+  userId !== undefined && config?.userId !== undefined && userId !== config.userId;
 
 export async function writeAutoState(state: AutoState): Promise<void> {
   await mkdir(configDir(), { recursive: true, mode: 0o700 });

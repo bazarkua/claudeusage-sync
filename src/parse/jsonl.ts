@@ -12,8 +12,13 @@ export const FAILED_REQUEST_MODEL = "<synthetic>";
 const LONG_PROMPT_TOKENS = 100_000;
 
 export type LogFile = {
+  // When the file came to this folder, in milliseconds: when it was made or copied here. A message from
+  // before that was written somewhere else.
+  arrivedAt: number;
   // When the file was last changed on this computer, in milliseconds. Copying a file sets it too.
   changedAt: number;
+  // The log folder that holds it. A computer can have several.
+  folder: string;
   // Whether a subagent wrote it. Its file is next to the one of the session.
   isSubagent: boolean;
 };
@@ -197,7 +202,7 @@ export async function* streamFile(filePath: string, onOpenRequest?: (time: numbe
 // Most sessions have no folder for subagents, and Claude Code can delete a folder while we read. Every
 // other problem stops the sync. When newer usage from other folders goes up, the usage in a folder that
 // we could not read is never sent.
-function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+export function ignoreMissing(error: NodeJS.ErrnoException): undefined {
   if (error.code === "ENOENT") return undefined;
   throw new Error("Cannot read all Claude Code logs. Give your user access to this folder and " +
     `run the same command again. ${error.message}`, { cause: error });

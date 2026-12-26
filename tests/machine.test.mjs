@@ -12,7 +12,8 @@ import { runSync } from "../dist/commands/sync.js";
 
 async function home(t) {
   const root = await mkdtemp(join(tmpdir(), "sync-home-"));
-  process.env.CLAUDEUSAGE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR = root;
+  // The home folder too: a sync can look for the last upload in the usual log folder.
+  for (const name of ["CLAUDEUSAGE_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE"]) process.env[name] = root;
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "projects", "demo"), { recursive: true });
   return join(root, ".claudeusage");

@@ -1,21 +1,25 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFile, chmod, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { buildPayload, hashWatermark } from "../dist/aggregate/payload.js";
 import { detailPieces } from "../dist/aggregate/price-detail.js";
-import { writeConfig } from "../dist/auth/config.js";
+import { readConfig, writeConfig } from "../dist/auth/config.js";
+import { deleteSyncedFolders, readSyncedFolders, saveSyncedFolders } from "../dist/auth/synced-folders.js";
+import { readAutoState, writeAutoState } from "../dist/auto/state.js";
 import { runSync } from "../dist/commands/sync.js";
 import { dedupe } from "../dist/parse/dedupe.js";
 import { readLogs } from "../dist/parse/read-logs.js";
 
 test("a made-up log folder gives exactly these tokens", async () => {
-  const { records } = await readLogs(fileURLToPath(new URL("fixtures/claude/projects", import.meta.url)));
+  const { records } = await readLogs([fileURLToPath(new URL("fixtures/claude/projects", import.meta.url))]);
   const { dailyBuckets } = buildPayload(dedupe(records), "test", "a".repeat(64));
   const counts = ({ inputTokens, outputTokens, cacheCreateTokens, cacheCreate1hTokens, cacheReadTokens }) =>
     [inputTokens, outputTokens, cacheCreateTokens, cacheCreate1hTokens, cacheReadTokens];
@@ -30,6 +34,22 @@ test("a made-up log folder gives exactly these tokens", async () => {
   ]);
 });
 
+test("a copied log came to its folder at the time of the copy, also when it kept its old dates", async t => {
+  const root = await mkdtemp(join(tmpdir(), "sync-arrival-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [written, copied] = ["written", "copied"].map(name => join(root, "demo", `${name}.jsonl`));
+  await mkdir(join(root, "demo"));
+  await writeFile(written, line("a", ago(0)));
+  await writeFile(copied, line("b", ago(HOUR)));
+  await utimes(copied, new Date(Date.now() - HOUR), new Date(Date.now() - HOUR));
+  await setTimeout(20);
+  await appendFile(written, line("c", ago(0)));
+  const { records } = await readLogs([root]);
+  const file = id => records.find(row => row.messageId === id).file;
+  assert.equal(file("a").arrivedAt < file("a").changedAt, true);
+  assert.equal(file("b").arrivedAt, file("b").changedAt);
+});
+
 const MODEL = "claude-sonnet-5";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -42,10 +62,12 @@ const prompt = (timestamp, text) => JSON.stringify({ type: "user", message: { ro
 const request = timestamp => JSON.stringify({ type: "user", timestamp }) + "\n";
 
 // A folder with these transcripts, and a server that keeps what it accepted.
-async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 200, earlierName } = {}) {
+async function computer(t, files, { approved, checkpoint, coverage = {}, detailStatus = 200, earlierName, isOlderServer } = {}) {
   const root = await mkdtemp(join(tmpdir(), "sync-accuracy-"));
-  process.env.CLAUDEUSAGE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR = root;
-  const project = join(root, "projects", "demo");
+  // The home folder too: a sync can look for the last upload in the usual log folder.
+  for (const name of ["CLAUDEUSAGE_CONFIG_DIR", "HOME", "USERPROFILE"]) process.env[name] = root;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  const project = join(root, ".claude", "projects", "demo");
   for (const [name, text] of Object.entries(files)) {
     await mkdir(dirname(join(project, name)), { recursive: true });
     await writeFile(join(project, name), text);
@@ -53,12 +75,18 @@ async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 20
   const uploads = [];
   const corrections = [];
   const requests = [];
+  const faster = [];
   let machineId;
   const state = { hasData: false, machineWindowEnd: null, accountWindowEnd: null, ...coverage };
   const server = createServer(async (request, response) => {
     response.setHeader("Date", new Date().toUTCString());
     let body = "";
     for await (const chunk of request) body += chunk;
+    // With "approved", the saved token is rejected, and a new sign-in gives this one.
+    if (request.url === "/api/cli/auth/start") return response.end(JSON.stringify({ deviceCode: "d", expiresIn: 60, interval: 1,
+      userCode: "c", verificationUri: "http://localhost", verificationUriComplete: "http://localhost" }));
+    if (request.url === "/api/cli/auth/poll") return response.end(JSON.stringify({ status: "approved", username: null, ...approved }));
+    if (approved && request.headers.authorization !== `Bearer ${approved.token}`) return response.writeHead(401).end();
     if (request.url.startsWith("/api/coverage")) {
       requests.push(request.url);
       const { searchParams } = new URL(request.url, "http://localhost");
@@ -66,6 +94,8 @@ async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 20
       machineId ??= id;
       const reply = id === machineId ? { ...state } : { hasData: state.hasData, accountWindowEnd: null, machineWindowEnd: null, ...earlierName };
       if (!searchParams.has("detail")) delete reply.uploadsWithoutDetail;
+      if (searchParams.has("allUploads") && !isOlderServer) reply.ownUploads = uploads.map(({ dailyBuckets, windowEnd, windowStart }) =>
+        ({ end: windowEnd, messages: dailyBuckets.reduce((sum, { perModel }) => sum + perModel[MODEL].messageCount, 0), start: windowStart }));
       return response.end(JSON.stringify(reply));
     }
     if (request.url === "/api/ingest/detail") {
@@ -75,10 +105,23 @@ async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 20
       if (detailStatus === 200) state.uploadsWithoutDetail = state.uploadsWithoutDetail?.filter(({ id }) => ids && !ids.includes(id));
       return response.end(JSON.stringify({ correctedDays: 1 }));
     }
-    const upload = JSON.parse(body);
+    // Like the real server: usage from before the last upload has to know this upload.
+    const { earlier, previousBatchId } = JSON.parse(body);
+    if (earlier && previousBatchId !== state.machineBatchId) {
+      return response.writeHead(409).end(JSON.stringify({ error: "ingest_overlap", lastAcceptedWindowEnd: state.machineWindowEnd }));
+    }
+    // Another sync of this computer was faster and uploaded this. null: only the answer gets lost.
+    const other = faster.shift();
+    const upload = other ?? JSON.parse(body);
     uploads.push(upload);
-    Object.assign(state, { hasData: true, machineWindowEnd: upload.windowEnd, machineWindowKey: upload.windowEndKey });
-    response.end(JSON.stringify({ accepted: true, messageCount: 1, newRecords: 1, updatedAt: "", userId: "test" }));
+    const batchId = `batch ${uploads.length}`;
+    Object.assign(state, { hasData: true, machineBatchId: batchId },
+      upload.earlier ? {} : { machineWindowEnd: upload.windowEnd, machineWindowKey: upload.windowEndKey });
+    // An upload that ends with the same message is a duplicate for the server.
+    const duplicate = Boolean(other) && other.windowEndKey === JSON.parse(body).windowEndKey;
+    if (other === null) return response.writeHead(502).end();
+    if (other && !duplicate) return response.writeHead(409).end(JSON.stringify({ error: "ingest_overlap", lastAcceptedWindowEnd: other.windowEnd }));
+    response.end(JSON.stringify({ accepted: true, batchId, duplicate, messageCount: 1, newRecords: 1, updatedAt: "", userId: "test" }));
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.close(); return rm(root, { recursive: true, force: true }); });
@@ -87,7 +130,7 @@ async function computer(t, files, { checkpoint, coverage = {}, detailStatus = 20
   await writeConfig({ apiBase, token: "cu_live_" + randomBytes(24).toString("hex"), ...checkpoint });
   const sum = field => uploads.flatMap(({ dailyBuckets }) => dailyBuckets)
     .reduce((total, { perModel }) => total + perModel[MODEL][field], 0);
-  return { corrections, project, requests, sum, uploads };
+  return { corrections, faster, project, requests, sum, uploads };
 }
 
 test("a response that is added to a file after it was read is not lost", async t => {
@@ -266,6 +309,35 @@ test("only the uploads from this log folder are corrected, without messages that
   assert.deepEqual([corrections.length, asked], [1, [true, false, true]]);
 });
 
+test("the price detail comes from the log folder that fits the upload exactly", async t => {
+  const [start, other, end, sent] = [50, 45, 40, 9].map(hours => ago(hours * HOUR));
+  const { corrections } = await computer(t, { "one.jsonl": line("start", start) + line("end", end) + line("sent", sent) },
+    { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" },
+      coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: hashWatermark("sent:r"),
+        uploadsWithoutDetail: [{ end, id: "old", messages: 2, start, subagents: true }] } });
+  // This folder is read first and has a copy of the first message.
+  await writeFile(join(await secondFolder(), "two.jsonl"), line("start", start) + line("other", other));
+  await runSync({});
+  // Nobody synced the other folder with this account yet.
+  assert.equal(corrections.length, 0);
+  delete process.env.CLAUDE_CONFIG_DIR;
+  await runSync({});
+  assert.deepEqual(corrections[0].pieces.map(piece => piece.firstMessageAt), [start, end]);
+});
+
+test("the price detail comes from the log folder that has the start of the upload", async t => {
+  const [start, other, gone, sent] = [50, 45, 40, 9].map(hours => ago(hours * HOUR));
+  const { corrections } = await computer(t, { "one.jsonl": line("start", start) + line("sent", sent) },
+    { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" },
+      coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: hashWatermark("sent:r"),
+        uploadsWithoutDetail: [{ end: gone, id: "old", messages: 2, start, subagents: true }] } });
+  // This folder is read first, and with one of the two messages it would fit too.
+  await writeFile(join(await secondFolder(), "two.jsonl"), line("other", other));
+  await saveSyncedFolders(await readConfig(), new Map([[join(process.env.HOME, ".claude", "projects"), null]]));
+  await runSync({});
+  assert.deepEqual(corrections[0].pieces.map(piece => piece.firstMessageAt), [start]);
+});
+
 test("a computer that got a new id with a new name goes on from its checkpoint", async t => {
   const sent = ago(50 * HOUR);
   const { sum } = await computer(t, { "a.jsonl": line("sent", sent) + line("new", ago(HOUR)) }, { checkpoint: { lastSyncAt: sent },
@@ -284,6 +356,283 @@ test("what another computer had not uploaded when its logs were copied goes up o
   await writeFile(join(project, "own.jsonl"), request(ago(MINUTE)) + line("d", own));
   await runSync({});
   assert.deepEqual(uploads.map(upload => [upload.windowStart, upload.windowEnd]), [[unsent, unsent], [own, own]]);
+});
+
+// The next sync is of a second log folder. Returns its project folder.
+async function secondFolder() {
+  process.env.CLAUDE_CONFIG_DIR = join(process.env.HOME, "work");
+  const second = join(process.env.CLAUDE_CONFIG_DIR, "projects", "demo");
+  await mkdir(second, { recursive: true });
+  return second;
+}
+
+test("a log folder that was away for one sync brings its usage when it is back", async t => {
+  const [a, old, b, c, d, e] = [20, 19, 9, 5, 4, 3].map(hours => ago(hours * HOUR));
+  const { uploads } = await computer(t, { "one.jsonl": line("a", a) });
+  await runSync({});
+  const second = await secondFolder();
+  const [work, away] = [process.env.CLAUDE_CONFIG_DIR, join(process.env.HOME, "away")];
+  await writeFile(join(second, "two.jsonl"), line("b", b));
+  await runSync({});
+  delete process.env.CLAUDE_CONFIG_DIR;
+  const one = join(process.env.HOME, ".claude", "projects", "demo", "one.jsonl");
+  await rename(work, away);
+  await appendFile(one, line("old", old) + line("d", d));
+  // An earlier sync could not send all of this folder.
+  await saveSyncedFolders(await readConfig(), new Map([[await realpath(join(process.env.HOME, ".claude", "projects")), null]]));
+  await runSync({});
+  await rename(away, work);
+  await appendFile(join(second, "two.jsonl"), line("c", c));
+  await appendFile(one, line("e", e));
+  await runSync({});
+  assert.deepEqual(uploads.map(upload => upload.windowStart), [a, b, old, d, c, e]);
+});
+
+test("usage of a third log folder that had to be left out goes up when its time is clear", async t => {
+  const [a, b, c, d, e, f] = [20, 9, 8, 7, 6, 5].map(hours => ago(hours * HOUR));
+  // This upload came from a folder that the CLI does not know: "c" can be in it.
+  const { sum, uploads } = await computer(t, { "one.jsonl": line("f", f) }, { checkpoint: { lastSyncAt: d, lastSyncMessageId: "d:r" },
+    coverage: { hasData: true, machineWindowEnd: d, machineWindowKey: hashWatermark("d:r") } });
+  uploads.push({ dailyBuckets: [{ perModel: { [MODEL]: { messageCount: 2 } } }], windowEnd: d, windowStart: b });
+  await runSync({});
+  const root = process.env.HOME;
+  const three = join(root, "three", "projects", "demo", "three.jsonl");
+  await writeFile(join(await secondFolder(), "two.jsonl"), line("a", a) + line("c", c) + line("e", e));
+  await runSync({});
+  assert.equal(console.log.mock.calls.filter(call => /left out 1 older message that may be/.test(call.arguments[0])).length, 1);
+  await mkdir(dirname(three), { recursive: true });
+  await writeFile(three, line("b", b) + line("d", d));
+  process.env.CLAUDE_CONFIG_DIR = join(root, "three");
+  await runSync({});
+  assert.deepEqual(uploads.slice(1).map(upload => [upload.windowStart, upload.windowEnd]), [[f, f], [a, a], [e, e], [c, c]]);
+  assert.equal(sum("messageCount"), 6);
+});
+
+test("a second log folder stays known when the sync stops after the server took its usage", async t => {
+  const [a, b, c, d] = [20, 9, 5, 4].map(hours => ago(hours * HOUR));
+  const { faster, uploads } = await computer(t, { "one.jsonl": line("a", a) });
+  await runSync({});
+  const two = join(await secondFolder(), "two.jsonl");
+  await writeFile(two, line("c", c));
+  // The server takes the upload, and its answer gets lost.
+  faster.push(null);
+  await assert.rejects(runSync({}), /ingest failed: 502/);
+  delete process.env.CLAUDE_CONFIG_DIR;
+  await appendFile(join(process.env.HOME, ".claude", "projects", "demo", "one.jsonl"), line("b", b));
+  await appendFile(two, line("d", d));
+  await runSync({});
+  assert.deepEqual(uploads.map(upload => upload.windowStart), [a, c, b, d]);
+});
+
+test("the list of log folders keeps what another sync adds, and another account does not get it", async t => {
+  await computer(t, {});
+  const [first, other] = ["cu_live_" + "1".repeat(48), "cu_live_" + "2".repeat(48)]
+    .map((token, index) => ({ apiBase: "http://localhost", token, userId: `user${index}` }));
+  await writeConfig(first);
+  await saveSyncedFolders(first, new Map([["one", "05"]]));
+  await saveSyncedFolders(first, new Map([["two", null]]));
+  assert.deepEqual([...await readSyncedFolders(first)], [["one", "05"], ["two", null]]);
+  // Several syncs that save at the same moment.
+  const many = Array.from({ length: 20 }, (_, index) => `folder ${index}`);
+  await Promise.all(many.map(folder => saveSyncedFolders(first, new Map([[folder, null]]))));
+  assert.equal((await readSyncedFolders(first)).size, 22);
+  // A run with the token of another account.
+  assert.deepEqual([...await readSyncedFolders({ ...first, token: other.token })], []);
+  await writeConfig(other);
+  assert.deepEqual([...await readSyncedFolders(other)], []);
+  await saveSyncedFolders(other, new Map([["four", null]]));
+  // A sync of the first account can still be running.
+  await saveSyncedFolders(first, new Map([["three", null]]));
+  assert.deepEqual([...await readSyncedFolders(other)], [["four", null]]);
+});
+
+test("another account that signs in during a sync gets only the log folder of this run", async t => {
+  const { uploads } = await computer(t, { "one.jsonl": line("a", ago(9 * HOUR)) },
+    { approved: { token: "cu_live_" + "2".repeat(48), userId: "second" }, checkpoint: { userId: "first" } });
+  t.mock.method(childProcess, "spawn", () => { throw new Error("no browser in tests"); });
+  const second = await secondFolder();
+  await writeFile(join(second, "two.jsonl"), line("b", ago(5 * HOUR)));
+  await saveSyncedFolders(await readConfig(), new Map([[join(process.env.HOME, ".claude", "projects"), null], [join(second, ".."), null]]));
+  await runSync({});
+  assert.deepEqual(uploads.map(({ dailyBuckets }) => dailyBuckets[0].perModel[MODEL].messageCount), [1]);
+  assert.equal((await readSyncedFolders(await readConfig())).size, 1);
+});
+
+for (const [name, before, hooks, expected] of [
+  ["another account signs in", "first", ".claude", "sign-in"],
+  ["an account signs in and nobody knows the last one", undefined, ".claude", "sign-in"],
+  ["the same account signs in again", "second", ".claude", undefined],
+  ["another account syncs the folder with the hooks", "first", "work", undefined],
+]) {
+  test(`${expected ? "auto upload pauses" : "auto upload stays on"} when ${name}, also when the upload fails`, async t => {
+    const { faster } = await computer(t, {}, { approved: { token: "cu_live_" + "2".repeat(48), userId: "second" }, checkpoint: { userId: before } });
+    t.mock.method(childProcess, "spawn", () => { throw new Error("no browser in tests"); });
+    await writeFile(join(await secondFolder(), "two.jsonl"), line("b", ago(5 * HOUR)));
+    await writeAutoState({ answer: "yes", claudeDir: join(process.env.HOME, hooks) });
+    faster.push(null);
+    await assert.rejects(runSync({}), /ingest failed: 502/);
+    assert.equal((await readAutoState()).paused, expected);
+  });
+}
+
+test("a preview of a new log folder shows its older usage, and a sync from a date says that it waits", async t => {
+  const [both, a, b, c] = [21, 20, 9, 5].map(hours => ago(hours * HOUR));
+  const { uploads } = await computer(t, { "one.jsonl": line("both", both) + line("b", b) });
+  await runSync({});
+  // Version 0.6.1 did not save which folder it read.
+  await writeFile(join(await secondFolder(), "two.jsonl"), line("both", both) + line("a", a) + line("c", c));
+  await rm(join(process.env.HOME, ".claudeusage", "log-folders.json"));
+  const printed = () => console.log.mock.calls.map(call => call.arguments.join(" ")).join("\n");
+  await runSync({ dryRun: true });
+  assert.match(printed(), /records: {6}2\n {2}windowStart: {2}(.*)\n/);
+  assert.equal(printed().match(/windowStart: {2}(.*)/)[1], a);
+  await runSync({ since: new Date(c).toLocaleDateString("en-CA") });
+  assert.match(printed(), /A sync without --since uploads it/);
+  assert.deepEqual(uploads.map(upload => upload.windowStart), [both, c]);
+});
+
+test("a wrong CLAUDE_CONFIG_DIR gives an error, also when another log folder has usage", async t => {
+  const { uploads } = await computer(t, { "one.jsonl": line("a", ago(5 * HOUR)) });
+  await writeFile(join(await secondFolder(), "two.jsonl"), line("b", ago(4 * HOUR)));
+  await runSync({});
+  process.env.CLAUDE_CONFIG_DIR = join(process.env.HOME, "wrok");
+  await assert.rejects(runSync({}), /No Claude Code usage found in .*wrok/);
+  assert.equal(uploads.length, 1);
+});
+
+// From, to, whether the usage is older than the last upload, and the upload before it.
+const order = uploads => uploads.map(upload => [upload.windowStart, upload.windowEnd, upload.earlier, upload.previousBatchId]);
+
+test("a second log folder brings its older usage too, and each upload has usage of one folder", async t => {
+  const [a, b, c, d, e, f, g, h, i] = [20, 9, 5, 4, 3, 2.5, 2, 1.5, 1].map(hours => ago(hours * HOUR));
+  const { uploads } = await computer(t, { "one.jsonl": line("b", b) + line("d", d) });
+  await runSync({});
+  const two = join(await secondFolder(), "two.jsonl");
+  const one = join(process.env.HOME, ".claude", "projects", "demo", "one.jsonl");
+  await writeFile(two, line("a", a) + line("c", c) + line("e", e));
+  await runSync({});
+  delete process.env.CLAUDE_CONFIG_DIR;
+  // One session goes on in the other folder.
+  const other = text => text.replace('"sessionId":"s"', '"sessionId":"other"');
+  await appendFile(one, other(line("g", g)));
+  await appendFile(two, other(line("f", f)));
+  await runSync({});
+  // A run with its own token knows only the current folder, so it misses "h".
+  await appendFile(one, line("i", i));
+  await appendFile(two, line("h", h));
+  await runSync({ token: "cu_live_" + "0".repeat(48) });
+  await runSync({});
+  const config = await readConfig();
+  assert.deepEqual([config.lastSyncAt, ...(await readSyncedFolders(config)).values()], [i, i, i]);
+  await runSync({});
+  assert.deepEqual(order(uploads), [[b, d, undefined, undefined], [a, c, true, "batch 1"], [e, e, undefined, "batch 2"],
+    [g, g, undefined, "batch 3"], [f, f, true, "batch 4"], [i, i, undefined, "batch 5"], [h, h, true, "batch 6"]]);
+  // Each session counts once on each day.
+  const daysOf = (...times) => new Set(times.map(time => new Date(time).toDateString())).size;
+  assert.equal(uploads.flatMap(({ dailyBuckets }) => dailyBuckets).reduce((sum, day) => sum + day.sessionCount, 0),
+    daysOf(a, b, c, d, e, h, i) + daysOf(f, g));
+});
+
+// Version 0.6.1 did not save which folder it read. After unlink the checkpoint is gone too.
+for (const name of ["an update from 0.6.1", "unlink"]) {
+  test(`after ${name}, a log folder goes up only when the member syncs it, and then all of it`, async t => {
+    const [start, older, end, unsent, newer] = [20, 12, 9, 6, 5].map(hours => ago(hours * HOUR));
+    const { project, uploads } = await computer(t, { "one.jsonl": line("start", start) + line("end", end) });
+    await runSync({});
+    await appendFile(join(project, "one.jsonl"), line("unsent", unsent));
+    await deleteSyncedFolders();
+    if (name === "unlink") await writeConfig({ apiBase: process.env.CLAUDEUSAGE_API, token: "cu_live_" + "a".repeat(48) });
+    const second = join(await secondFolder(), "two.jsonl");
+    await writeFile(second, line("older", older));
+    await runSync({});
+    console.log.mock.resetCalls();
+    await runSync({ dryRun: true });
+    assert.match(console.log.mock.calls.map(call => call.arguments.join(" ")).join("\n"), /messages: +0\n/);
+    await appendFile(second, line("newer", newer));
+    await runSync({});
+    delete process.env.CLAUDE_CONFIG_DIR;
+    await runSync({});
+    assert.deepEqual(uploads.map(({ windowEnd, windowStart }) => [windowStart, windowEnd]),
+      [[start, end], [older, older], [newer, newer], [unsent, unsent]]);
+  });
+}
+
+for (const unreadable of [".claude", ".claude/projects"]) {
+  test(`the usual log folder does not stop the sync of another one when ${unreadable} can't be read`, { skip: process.getuid?.() === 0 || process.platform === "win32" }, async t => {
+    const sent = ago(9 * HOUR);
+    // Claude Code deleted the log with the last uploaded message.
+    const { sum } = await computer(t, { "unused.jsonl": line("a", ago(20 * HOUR)) }, { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" },
+      coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: hashWatermark("sent:r") } });
+    await writeFile(join(await secondFolder(), "two.jsonl"), line("b", ago(5 * HOUR)));
+    const path = join(process.env.HOME, unreadable);
+    await chmod(path, 0o000);
+    await runSync({}).finally(() => chmod(path, 0o700));
+    assert.equal(sum("messageCount"), 1);
+  });
+}
+
+test("a second log folder can have a very large number of messages", async t => {
+  const { sum } = await computer(t, { "one.jsonl": line("a", ago(5 * HOUR)) });
+  await runSync({});
+  // Many from before the last upload and many from after it. The first folder has older new usage.
+  const rows = [9, 1].flatMap(hours => Array.from({ length: 130_000 }, (_, index) => line(`${hours}-${index}`, ago(hours * HOUR - index))));
+  await writeFile(join(await secondFolder(), "two.jsonl"), rows.join(""));
+  await appendFile(join(process.env.HOME, ".claude", "projects", "demo", "one.jsonl"), line("b", ago(4 * HOUR)));
+  await runSync({});
+  assert.equal(sum("messageCount"), 260_002);
+});
+
+test("a second log folder waits with its older usage for a server that lists the uploads", async t => {
+  const [a, b, c] = [20, 9, 5].map(hours => ago(hours * HOUR));
+  const { uploads } = await computer(t, { "one.jsonl": line("b", b) }, { isOlderServer: true });
+  await runSync({});
+  await writeFile(join(await secondFolder(), "two.jsonl"), line("a", a) + line("c", c));
+  await runSync({});
+  assert.deepEqual(order(uploads), [[b, b, undefined, undefined], [c, c, undefined, "batch 1"]]);
+});
+
+test("usage of a second log folder goes up later when a faster sync of the first folder left it out", async t => {
+  const [a, b, c, d, e] = [9, 5, 2, 1, 0.5].map(hours => ago(hours * HOUR));
+  const { faster, uploads } = await computer(t, { "one.jsonl": line("a", a) });
+  await runSync({});
+  const two = join(await secondFolder(), "two.jsonl");
+  await writeFile(two, line("b", b));
+  await runSync({});
+  await appendFile(join(process.env.HOME, ".claude", "projects", "demo", "one.jsonl"), line("d", d) + line("e", e));
+  await appendFile(two, line("c", c));
+  faster.push({ dailyBuckets: [{ perModel: { [MODEL]: { messageCount: 1 } } }], windowEnd: d, windowEndKey: hashWatermark("d:r"), windowStart: d });
+  await runSync({});
+  await runSync({});
+  assert.deepEqual(order(uploads).map(([from, , earlier]) => [from, earlier]), [[a, undefined], [b, undefined], [d, undefined], [e, undefined], [c, true]]);
+});
+
+test("usage of a second log folder does not go up again when faster syncs sent both folders", async t => {
+  const [a, b, c, d] = [9, 5, 2, 1].map(hours => ago(hours * HOUR));
+  const { faster, uploads } = await computer(t, { "one.jsonl": line("a", a) });
+  await runSync({});
+  const two = join(await secondFolder(), "two.jsonl");
+  await writeFile(two, line("b", b));
+  await runSync({});
+  await appendFile(join(process.env.HOME, ".claude", "projects", "demo", "one.jsonl"), line("d", d));
+  await appendFile(two, line("c", c));
+  faster.push({ dailyBuckets: [{ perModel: { [MODEL]: { messageCount: 2 } } }], windowEnd: d, windowEndKey: hashWatermark("d:r"), windowStart: c });
+  await assert.rejects(runSync({}), /another sync of this computer/);
+  await runSync({});
+  assert.deepEqual(order(uploads).map(([from]) => from), [a, b, c]);
+});
+
+test("a response that a second log folder still waits for goes up later", async t => {
+  const [a, b, sent] = [ago(HOUR), ago(4 * MINUTE), ago(2 * MINUTE)];
+  const { uploads } = await computer(t, { "one.jsonl": request(ago(3 * MINUTE)) + line("sent", sent) });
+  await runSync({});
+  const two = join(await secondFolder(), "two.jsonl");
+  await writeFile(two, line("a", a) + request(ago(5 * MINUTE)));
+  await runSync({});
+  await appendFile(two, line("b", b));
+  // Also when the next sync is for the first folder.
+  delete process.env.CLAUDE_CONFIG_DIR;
+  await runSync({});
+  assert.deepEqual(order(uploads), [[sent, sent, undefined, undefined], [a, a, true, "batch 1"], [b, b, true, "batch 2"]]);
 });
 
 test("a background sync reads all files when some recent logs are a copy", async t => {

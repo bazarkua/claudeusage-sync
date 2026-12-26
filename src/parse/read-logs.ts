@@ -18,6 +18,8 @@ export const REQUEST_WRITE_DELAY_MS = 5_000;
 export type LogRead = {
   // Every message up to this time (in milliseconds) is in records.
   completeUntil: number;
+  // The log folders that were read.
+  folders: string[];
   // True when only recently changed files were read.
   partial: boolean;
   records: RawRecord[];
@@ -32,25 +34,32 @@ export type LogRead = {
 // records are complete until just before the oldest open request. Without one, they
 // are complete up to the start of the read, minus the moment it takes to write a
 // request. The clock is read first, because files keep growing while we read them.
-export async function readLogs(rootDir: string, changedSince?: number): Promise<LogRead> {
+export async function readLogs(folders: string[], changedSince?: number): Promise<LogRead> {
   const startedAt = Date.now();
   let completeUntil = startedAt - REQUEST_WRITE_DELAY_MS;
   const records: RawRecord[] = [];
-  for await (const path of transcriptFiles(rootDir)) {
-    const { ctimeMs, mtimeMs } = await stat(path);
-    if (changedSince !== undefined && mtimeMs < changedSince) continue;
-    // <rootDir>/<project>/<session>.jsonl is a main file. Subagent files are deeper.
-    const file: LogFile = { changedAt: ctimeMs, isSubagent: resolve(path, "../..") !== resolve(rootDir) };
-    const mayGrow = mtimeMs > startedAt - MAX_HELD_MINUTES * MINUTE;
-    const onOpenRequest = (time: number, isSure: boolean) => {
-      const heldMinutes = isSure ? MAX_HELD_MINUTES : UNSURE_HELD_MINUTES;
-      // A closed session can end with a request too, so there is a limit.
-      completeUntil = Math.min(completeUntil, Math.max(time - 1, startedAt - heldMinutes * MINUTE));
-    };
-    for await (const record of streamFile(path, mayGrow ? onOpenRequest : undefined)) {
-      record.file = file;
-      records.push(record);
+  for (const folder of folders) {
+    for await (const path of transcriptFiles(folder)) {
+      const { birthtimeMs, ctimeMs, mtimeMs } = await stat(path);
+      if (changedSince !== undefined && mtimeMs < changedSince) continue;
+      // <folder>/<project>/<session>.jsonl is a main file. Subagent files are deeper.
+      const isSubagent = resolve(path, "../..") !== resolve(folder);
+      // A copied file is a new file, or it keeps the dates of the first one (cp -c, Finder), and then only
+      // ctime is new. Writing to a file sets mtime and ctime to the same time. Some disks do not save when
+      // a file was made: then birthtime is 0, and the last change is the only time that we know.
+      const arrivedAt = ctimeMs - mtimeMs > MINUTE ? ctimeMs : birthtimeMs || ctimeMs;
+      const file: LogFile = { arrivedAt, changedAt: ctimeMs, folder, isSubagent };
+      const mayGrow = mtimeMs > startedAt - MAX_HELD_MINUTES * MINUTE;
+      const onOpenRequest = (time: number, isSure: boolean) => {
+        const heldMinutes = isSure ? MAX_HELD_MINUTES : UNSURE_HELD_MINUTES;
+        // A closed session can end with a request too, so there is a limit.
+        completeUntil = Math.min(completeUntil, Math.max(time - 1, startedAt - heldMinutes * MINUTE));
+      };
+      for await (const record of streamFile(path, mayGrow ? onOpenRequest : undefined)) {
+        record.file = file;
+        records.push(record);
+      }
     }
   }
-  return { completeUntil, partial: changedSince !== undefined, records };
+  return { completeUntil, folders, partial: changedSince !== undefined, records };
 }

@@ -56,6 +56,7 @@ type IngestPayload = {
   trigger?: "auto" | "manual"; // whether auto upload or a person started this sync
   machineId: string;       // one-way SHA-256 hash, see below
   previousBatchId?: string | null; // receipt from the last accepted upload
+  earlier?: true;          // this usage is older than the end of the last upload
   windowEndKey?: string;   // one-way hash for messages at the same instant
   windowStart: string;     // ISO timestamp of the earliest record in this sync
   windowEnd: string;       // ISO timestamp of the latest record in this sync
@@ -201,7 +202,7 @@ It prints nothing, never opens a browser and does not make Claude Code wait.
 | ----- | ---- |
 | `~/.claude/settings.json` | Two [hooks](https://code.claude.com/docs/en/hooks), `SessionEnd` and `SessionStart`. Your other settings and hooks stay. |
 | `~/.claudeusage/app/` | A fixed copy of this program, about 8 MB. It never updates by itself. A manual sync with a newer version updates it. |
-| `~/.claudeusage/auto.json` | Your answer, the last automatic run and its result, and the time of the next one. |
+| `~/.claudeusage/auto.json` | Your answer, the account it is for, the last automatic run and its result, and the time of the next one. |
 
 `auto off` removes the hooks and the copy, and remembers the answer "no". `unlink` and `logout`
 turn auto upload off too.
@@ -211,6 +212,8 @@ When an upload is not possible:
 - **No active trial or plan:** auto upload pauses and checks again once a day. It continues by
   itself when the plan is back.
 - **Sign-in rejected:** it stops until you run `npx claudeusage-sync` again.
+- **Another account signed in:** it stops until you sync the folder with the two hooks by hand, or run
+  `npx claudeusage-sync auto on` for it. Until then, its usage does not go to the new account.
 - **No internet:** it tries again after an hour, the next time a session ends.
 
 `npx claudeusage-sync status` shows the last result. Auto upload needs Claude Code 2.1.139 or
@@ -260,8 +263,27 @@ Mostly for CI and local testing:
 | Variable                 | Effect |
 | ------------------------ | ------ |
 | `CLAUDEUSAGE_API`        | Override the API base URL (default `https://www.claudeusage.com`). Use a separate config directory per server. |
-| `CLAUDE_CONFIG_DIR`      | Override the Claude config directory; the CLI reads `<dir>/projects`. Default `~/.claude`. |
+| `CLAUDE_CONFIG_DIR`      | Override the Claude config directory; the CLI reads `<dir>/projects`. Default `~/.claude`. See [Several Claude Code folders](#several-claude-code-folders). |
 | `CLAUDEUSAGE_CONFIG_DIR` | Override where the CLI stores its own config (default `~`, i.e. `~/.claudeusage`). |
+
+### Several Claude Code folders
+
+If you use Claude Code with more than one folder on a computer, sync one time for each of them:
+
+```sh
+npx claudeusage-sync
+CLAUDE_CONFIG_DIR=~/.claude-work npx claudeusage-sync
+```
+
+After that, every sync reads all of these folders. An automatic one does too, but it only starts after
+sessions of the folder where you turned it on. The paths of the folders stay in
+`~/.claudeusage/log-folders.json` on your computer. A folder that is away for some time, for example on
+another disk, stays in the list. `unlink` removes the list, so after it, sync one time for each folder
+again.
+
+A message that is in two folders counts once. When the CLI can't tell whether older usage of a second
+folder was uploaded before, or when that usage was copied from another computer, it leaves it out and
+says how many messages that is.
 
 ---
 
