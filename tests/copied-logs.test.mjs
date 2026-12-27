@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { uploadedElsewhere } from "../dist/aggregate/copied-logs.js";
 import { splitRecords } from "../dist/commands/sync.js";
+import { FAILED_REQUEST_MODEL } from "../dist/parse/jsonl.js";
 
 // "05T10" is 10:00 UTC on 5 December.
 const at = time => `2026-12-${time}:00:00.000Z`;
@@ -15,8 +16,8 @@ function session(name, changed, ...times) {
     requestId: "request", sessionId: name, timestamp: at(time) }));
 }
 const writtenHere = rows => rows.map(row => ({ ...row, file: { ...row.file, arrivedAt: Date.parse(rows[0].timestamp) } }));
-const failed = rows => rows.map(row => ({ ...row, model: "<synthetic>" }));
-const day = (start, end, messages) => ({ end: at(end), messages, start: at(start) });
+const failed = rows => rows.map(row => ({ ...row, model: FAILED_REQUEST_MODEL }));
+const day = (start, end, messages, failedRequestsCounted = false) => ({ end: at(end), failedRequestsCounted, messages, start: at(start) });
 
 // What the other computer uploaded on three days. The logs were copied on the 7th at 12:00.
 const uploaded = [day("05T08", "05T11", 3), day("06T08", "06T11", 3)];
@@ -24,6 +25,10 @@ const copy = changed => [
   ...session("first", changed, "05T08", "05T09", "05T11"),
   ...session("second", changed, "06T08", "06T09", "06T11"),
 ];
+
+// Here are two of three uploaded messages with a failed request in between, and a message in an older file.
+const withFailed = [...session("copied", "07T12", "06T08", "06T11"), ...failed(session("copied", "07T12", "06T10")),
+  ...writtenHere(session("own", "06T09", "05T15", "06T09"))];
 
 const cases = [
   ["a copied log is left out, and what was added to it here is not",
@@ -43,11 +48,18 @@ const cases = [
     [...writtenHere(session("early", "06T09", "06T09")),
       ...writtenHere([...session("late", "06T11", "06T08", "06T11"), ...failed(session("late", "06T11", "06T10"))])],
     [day("06T08", "06T11", 3)], []],
-  // A version before 0.5.0 counted the failed request, so "own" was never sent. But a later version that had
-  // "own" from here gives the same three messages, and then it was sent.
-  ["usage from before the copy is left out when the count agrees only with a failed request",
-    [...session("copied", "07T12", "06T08", "06T11"), ...failed(session("copied", "07T12", "06T10")),
-      ...writtenHere(session("own", "06T09", "05T15", "06T09"))], [day("06T08", "06T11", 3)], ["own-05T15"]],
+  ["nearly as many messages as the upload had are not enough when a failed request is one of them",
+    [...writtenHere(session("early", "06T09", "06T09")),
+      ...writtenHere([...session("late", "06T12", "06T01", "06T02", "06T03", "06T04", "06T05", "06T06", "06T07", "06T08", "06T11", "06T12"),
+        ...failed(session("late", "06T12", "06T10"))])], [day("06T01", "06T12", 11)], []],
+  ["usage from before the copy is left out when the count agrees only with a failed request that the upload did not count",
+    withFailed, [day("06T08", "06T11", 3)], ["own-05T15"]],
+  ["usage from before the copy stays when the upload counted the failed request",
+    withFailed, [day("06T08", "06T11", 3, true)], ["own-05T15", "own-06T09"]],
+  ["usage from before the copy is left out when more failed requests than missing messages are here",
+    [...withFailed, ...failed(session("more", "07T12", "06T10"))], [day("06T08", "06T11", 3)], ["own-05T15"]],
+  ["a failed request changes nothing when the other files hold the whole upload",
+    [...withFailed, ...session("third", "07T12", "06T10")], [day("06T08", "06T11", 3)], ["own-05T15", "own-06T09"]],
   ["a failed request does not make an earlier day of a copied session look like usage of this computer",
     [...session("copied", "06T14", "05T09", "06T09"), ...session("late", "06T14", "06T08", "06T12"),
       ...failed(session("late", "06T14", "06T11")), ...writtenHere(session("own", "06T10", "06T10"))],
@@ -68,10 +80,20 @@ const cases = [
     [day("06T08", "06T11", 30)], ["own-06T10"]],
 ];
 
-for (const [name, records, days, expected] of cases) {
-  test(name, () => {
-    const usage = records.filter(row => row.model !== "<synthetic>");
-    const { selected } = splitRecords(usage, undefined, uploadedElsewhere(records, [days]).uploaded);
-    assert.deepEqual(selected.map(row => row.messageId), expected);
-  });
+// The messages that a sync would upload.
+function toUpload(records, days) {
+  const { unsure, uploaded } = uploadedElsewhere(records, [days]);
+  const usage = records.filter(row => row.model !== FAILED_REQUEST_MODEL);
+  return splitRecords(usage, undefined, new Set([...uploaded, ...unsure])).selected.map(row => row.messageId);
 }
+
+for (const [name, records, days, expected] of cases) {
+  test(name, () => assert.deepEqual(toUpload(records, days), expected));
+}
+
+test("a day whose count agrees only with a failed request still tells when the copy came", () => {
+  const records = [...withFailed, ...session("copied", "07T12", "07T08"), ...session("own", "07T15", "07T11", "07T14")];
+  const days = [day("06T08", "06T11", 3), day("07T08", "07T20", 9)];
+  assert.equal(uploadedElsewhere(records, [days]).copiedAt, Date.parse(at("07T12")));
+  assert.deepEqual(toUpload(records, days), ["own-05T15", "own-07T14"]);
+});

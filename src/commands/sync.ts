@@ -605,7 +605,8 @@ async function syncAccount(
   // Only the upload leaves future records out. The checks above need them to
   // recognize an earlier upload when this computer's clock is now too slow.
   const { held, uploadable } = uploadableRecords(complete, latestUploadTime(Date.now(), coverage.serverNow));
-  const { copiedAt, uploaded: elsewhere } = uploadedElsewhere(records, otherComputers);
+  const { copiedAt, unsure, uploaded } = uploadedElsewhere(records, otherComputers);
+  const elsewhere = new Set([...uploaded, ...unsure]);
   const start = cursorAfterProbe(config, coverage);
   let { selected, sent } = splitRecords(uploadable, start, elsewhere);
   const copied = elsewhere.size ? splitRecords(uploadable, start).selected.length - selected.length : 0;
@@ -614,11 +615,13 @@ async function syncAccount(
   }
   if (options.since) {
     const cutoff = parseSince(options.since);
-    const inRange = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
-    if (inRange.length && inRange.length !== selected.length) {
+    const isInRange = (row: RawRecord) => Date.parse(row.timestamp) >= cutoff;
+    // Maybe no computer uploaded the unsure ones, so they count as unsent here.
+    const { selected: unsent } = splitRecords(uploadable, start, uploaded);
+    if (unsent.some(isInRange) && !unsent.every(isInRange)) {
       throw new Error("There are unsent records before --since. Run a normal sync first.");
     }
-    selected = inRange;
+    selected = selected.filter(isInRange);
   }
 
   if (selected.length) {

@@ -22,8 +22,12 @@ const ingestResponseSchema = z.object({
 export type IngestResult = z.infer<typeof ingestResponseSchema>;
 
 const isoTime = z.string().transform(value => new Date(value).toISOString());
-// One day of an upload: the times of its first and last message, and how many messages it had.
-const uploadedDaySchema = z.object({ end: isoTime, messages: z.number(), start: isoTime });
+// One day of an upload: the times of its first and last message, how many messages it had, and whether
+// failed requests are among them. Versions before 0.5.0 counted those. Older servers don't tell, and then
+// it is safer to take it for a later version.
+const uploadedDaySchema = z.object({
+  end: isoTime, failedRequestsCounted: z.boolean().default(false), messages: z.number(), start: isoTime,
+});
 export type UploadedDay = z.infer<typeof uploadedDaySchema>;
 
 const coverageResponseSchema = z.object({

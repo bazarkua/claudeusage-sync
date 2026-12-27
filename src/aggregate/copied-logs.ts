@@ -3,6 +3,8 @@ import { dedupe, recordWatermarkKey } from "../parse/dedupe.js";
 import { FAILED_REQUEST_MODEL, type RawRecord } from "../parse/jsonl.js";
 import { byFolder } from "./log-folders.js";
 
+type CopiedMessages = { copiedAt: number; unsure: Set<string>; uploaded: Set<string> };
+
 // A copy can lack some messages of a day, for example when a log was deleted by hand.
 const NEARLY_ALL = 0.9;
 
@@ -23,21 +25,26 @@ export function hasCopiedLogs(records: RawRecord[], computers: UploadedDay[][]):
 //
 // copiedAt is when the logs came to this computer, when a whole day of them did.
 //
+// unsure holds the messages of a day whose count agrees only with the failed requests here. They stay
+// out too, but maybe no computer uploaded them.
+//
 // Time: O(D * M) for D uploaded days that are here and M messages. A copy of 30 days of heavy use has
 // about 200 and 100,000 of them, which takes 0.3 seconds. Reading such logs takes several.
-export function uploadedElsewhere(records: RawRecord[], computers: UploadedDay[][]): { copiedAt: number; uploaded: Set<string> } {
+export function uploadedElsewhere(records: RawRecord[], computers: UploadedDay[][]): CopiedMessages {
   // Each upload holds the usage of one log folder, so each folder here is compared on its own.
   const found = byFolder(records).map(rows => copiedMessages(rows, computers));
   return {
     copiedAt: Math.min(Infinity, ...found.map(({ copiedAt }) => copiedAt)),
+    unsure: new Set(found.flatMap(({ unsure }) => [...unsure])),
     uploaded: new Set(found.flatMap(({ uploaded }) => [...uploaded])),
   };
 }
 
-function copiedMessages(records: RawRecord[], computers: UploadedDay[][]): { copiedAt: number; uploaded: Set<string> } {
+function copiedMessages(records: RawRecord[], computers: UploadedDay[][]): CopiedMessages {
   const uploaded = new Set<string>();
+  const unsure = new Set<string>();
   let copiedAt = Infinity;
-  if (!hasCopiedLogs(records, computers)) return { copiedAt, uploaded };
+  if (!hasCopiedLogs(records, computers)) return { copiedAt, unsure, uploaded };
   const messages = dedupe(records);
   const byTime = new Map(records.map(row => [row.timestamp, row]));
   const oldest = messages[0].timestamp;
@@ -53,7 +60,7 @@ function copiedMessages(records: RawRecord[], computers: UploadedDay[][]): { cop
     };
     const arrivals: number[] = [];
     let copiedDayBefore = false;
-    for (const { start, end, messages: count } of days) {
+    for (const { start, end, failedRequestsCounted, messages: count } of days) {
       const first = byTime.get(start);
       const last = byTime.get(end);
       const edges = [first, last].filter(row => row !== undefined);
@@ -71,10 +78,11 @@ function copiedMessages(records: RawRecord[], computers: UploadedDay[][]): { cop
         const arrivedLater = inside.filter(row => (row.file?.changedAt ?? Infinity) >= arrived);
         const theirs = arrivedLater.length >= count ? arrivedLater : inside;
         add(theirs, theirs.length <= count / NEARLY_ALL);
-        // Versions before 0.5.0 counted failed requests as messages, later ones don't, and the server doesn't
-        // tell which one made the upload. So when the count agrees only with the failed requests here, a
-        // message in an older file can be from the upload too.
-        if (arrivedLater.filter(row => row.model !== FAILED_REQUEST_MODEL).length < count) add(inside, false);
+        // When it agrees only with failed requests that the upload did not count, a message in an older file
+        // can be from the upload too.
+        if (!failedRequestsCounted && theirs.filter(row => row.model !== FAILED_REQUEST_MODEL).length < count) {
+          for (const row of inside) unsure.add(recordWatermarkKey(row));
+        }
         copiedAt = Math.min(copiedAt, arrived);
       } else if (first && copiedDayBefore) {
         // The copy was made during this day, and the other computer was used after it.
@@ -89,5 +97,5 @@ function copiedMessages(records: RawRecord[], computers: UploadedDay[][]): { cop
       if (row.sessionId && row.timestamp <= (theirNewest.get(row.sessionId) ?? "")) uploaded.add(recordWatermarkKey(row));
     }
   }
-  return { copiedAt, uploaded };
+  return { copiedAt, unsure, uploaded };
 }

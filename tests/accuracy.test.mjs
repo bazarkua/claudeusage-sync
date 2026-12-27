@@ -385,6 +385,37 @@ test("what another computer had not uploaded when its logs were copied goes up o
   assert.deepEqual(uploads.map(upload => [upload.windowStart, upload.windowEnd]), [[unsent, unsent], [own, own]]);
 });
 
+// Another computer uploaded three messages between 51 and 49 hours ago. Here are two of them with a failed
+// request, and a message from that time in an older file.
+async function computerWithFailedRequest(t, more, failedRequestsCounted) {
+  const [sent, first, own, failed, last] = [60, 51, 50.5, 50, 49].map(hours => ago(hours * HOUR));
+  const fixture = await computer(t, { ...more, "sent.jsonl": line("sent", sent), "own.jsonl": line("own", own).replace('"sessionId":"s"', '"sessionId":"own"') },
+    { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" }, coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: hashWatermark("sent:r"),
+      otherComputers: [[{ end: last, failedRequestsCounted, messages: 3, start: first }]] } });
+  await setTimeout(20);
+  await writeFile(join(fixture.project, "copied.jsonl"), line("first", first) + line("failed", failed, "<synthetic>", "stop_sequence") + line("last", last));
+  return { ...fixture, own };
+}
+
+// Versions before 0.5.0 counted failed requests, and older servers don't tell which version it was.
+for (const [counted, isUploaded] of [[true, true], [false, false], [undefined, false]]) {
+  test(`usage from the time of a copied upload goes up: ${isUploaded}, failed requests counted: ${counted}`, async t => {
+    const { own, uploads } = await computerWithFailedRequest(t, {}, counted);
+    await runSync({});
+    assert.deepEqual(uploads.map(upload => [upload.windowStart, upload.windowEnd]), isUploaded ? [[own, own]] : []);
+  });
+}
+
+test("--since does not go past a message that maybe went up", async t => {
+  const sent = ago(HOUR);
+  const { uploads } = await computerWithFailedRequest(t, { "new.jsonl": line("new", sent) }, false);
+  const daysAgo = days => new Date(Date.now() - days * 24 * HOUR).toLocaleDateString("sv-SE");
+  await assert.rejects(runSync({ since: daysAgo(1) }), /unsent records before --since/);
+  assert.equal(uploads.length, 0);
+  await runSync({ since: daysAgo(3) });
+  assert.deepEqual(uploads.map(upload => [upload.windowStart, upload.windowEnd]), [[sent, sent]]);
+});
+
 // The next sync is of a second log folder. Returns its project folder.
 async function secondFolder() {
   process.env.CLAUDE_CONFIG_DIR = join(process.env.HOME, "work");
