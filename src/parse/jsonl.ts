@@ -1,6 +1,5 @@
 import { publicModelId } from "./model-id.js";
-import { createReadStream } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 const READ_BYTES = 1024 * 1024;
@@ -139,8 +138,10 @@ function extract(parsed: unknown): RawRecord | null {
 // Memory: one block plus the longest line.
 async function* linesWith(texts: string[], filePath: string): AsyncGenerator<string> {
   const isNeeded = (line: string) => texts.some(text => line.includes(text));
+  const file = await open(filePath).catch(ignoreMissing);
+  if (!file) return;
   let unfinished = "";
-  const blocks: AsyncIterable<string> = createReadStream(filePath, { encoding: "latin1", highWaterMark: READ_BYTES });
+  const blocks: AsyncIterable<string> = file.createReadStream({ encoding: "latin1", highWaterMark: READ_BYTES });
   for await (const block of blocks) {
     const lines = block.split("\n");
     lines[0] = unfinished + lines[0];
@@ -199,12 +200,12 @@ export async function* streamFile(filePath: string, onOpenRequest?: (time: numbe
   }
 }
 
-// Most sessions have no folder for subagents, and Claude Code can delete a folder while we read. Every
-// other problem stops the sync. When newer usage from other folders goes up, the usage in a folder that
-// we could not read is never sent.
+// Most sessions have no folder for subagents, and Claude Code can delete a folder or an old log while we
+// read. Every other problem stops the sync. When newer usage from other folders goes up, the usage that we
+// could not read is never sent.
 export function ignoreMissing(error: NodeJS.ErrnoException): undefined {
   if (error.code === "ENOENT") return undefined;
-  throw new Error("Cannot read all Claude Code logs. Give your user access to this folder and " +
+  throw new Error("Cannot read all Claude Code logs. Give your user access to this path and " +
     `run the same command again. ${error.message}`, { cause: error });
 }
 

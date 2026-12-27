@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFile, chmod, mkdir, mkdtemp, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
+import fs, { appendFile, chmod, mkdir, mkdtemp, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -177,12 +178,34 @@ for (const [name, files, messages, text] of [
   });
 }
 
-test("a folder that can't be read stops the sync, so that its usage is not skipped", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async t => {
+// The log goes away right after its folder was listed, and right after its dates were read.
+for (const [method, target] of [["readdir", "demo"], ["stat", "gone.jsonl"]]) {
+  test(`a log that Claude Code deletes during the sync does not stop it (after ${method})`, async t => {
+    const { project, sum } = await computer(t, { "a.jsonl": line("a", ago(HOUR)), "gone.jsonl": line("b", ago(2 * HOUR)) });
+    const original = fs[method];
+    const mock = t.mock.method(fs, method, async (path, options) => {
+      const result = await original(path, options);
+      if (basename(path) === target) await rm(join(project, "gone.jsonl"), { force: true });
+      return result;
+    });
+    syncBuiltinESMExports();
+    try {
+      await runSync({});
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(sum("messageCount"), 1);
+  });
+}
+
+test("a folder or a file that can't be read stops the sync, so that its usage is not skipped", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async t => {
   const { project, sum } = await computer(t, { "a.jsonl": line("a", ago(HOUR)), "../locked/b.jsonl": line("b", ago(2 * HOUR)) });
-  const locked = join(project, "../locked");
-  await chmod(locked, 0o000);
-  await assert.rejects(runSync({}), /Cannot read all Claude Code logs.*permission denied.*locked/);
-  await chmod(locked, 0o700);
+  for (const locked of [join(project, "../locked/b.jsonl"), join(project, "../locked")]) {
+    await chmod(locked, 0o000);
+    await assert.rejects(runSync({}), /Cannot read all Claude Code logs.*permission denied.*locked/);
+    await chmod(locked, 0o700);
+  }
   await runSync({});
   assert.equal(sum("messageCount"), 2);
 });

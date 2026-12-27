@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { streamFile, transcriptFiles, type LogFile, type RawRecord } from "./jsonl.js";
+import { ignoreMissing, streamFile, transcriptFiles, type LogFile, type RawRecord } from "./jsonl.js";
 
 const MINUTE = 60_000;
 // The longest time we hold usage back for an open request. A file that was silent for longer belongs to
@@ -40,7 +40,9 @@ export async function readLogs(folders: string[], changedSince?: number): Promis
   const records: RawRecord[] = [];
   for (const folder of folders) {
     for await (const path of transcriptFiles(folder)) {
-      const { birthtimeMs, ctimeMs, mtimeMs } = await stat(path);
+      const times = await stat(path).catch(ignoreMissing);
+      if (!times) continue;
+      const { birthtimeMs, ctimeMs, mtimeMs } = times;
       if (changedSince !== undefined && mtimeMs < changedSince) continue;
       // <folder>/<project>/<session>.jsonl is a main file. Subagent files are deeper.
       const isSubagent = resolve(path, "../..") !== resolve(folder);
