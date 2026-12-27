@@ -629,7 +629,8 @@ async function syncAccount(
   if (options.since) {
     const cutoff = parseSince(options.since);
     const isInRange = (row: RawRecord) => Date.parse(row.timestamp) >= cutoff;
-    if (unsent.some(isInRange) && !unsent.every(isInRange)) {
+    // Without a message to send, a normal sync would change nothing.
+    if (selected.length && unsent.some(isInRange) && !unsent.every(isInRange)) {
       throw new Error("There are unsent records before --since. Run a normal sync first.");
     }
     selected = selected.filter(isInRange);

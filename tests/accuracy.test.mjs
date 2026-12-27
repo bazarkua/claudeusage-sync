@@ -386,13 +386,13 @@ test("what another computer had not uploaded when its logs were copied goes up o
   assert.deepEqual(uploads.map(upload => [upload.windowStart, upload.windowEnd]), [[unsent, unsent], [own, own]]);
 });
 
-// Another computer uploaded three messages between 51 and 49 hours ago. Here are two of them with a failed
+// Another computer uploaded three messages between 75 and 49 hours ago. Here are two of them with a failed
 // request, and a message from that time in an older file.
 const leftOut = () => console.log.mock.calls.map(call => stripVTControlCharacters(call.arguments[0])).filter(text => text.startsWith("left out"));
 const OWN_MODEL = "claude-opus-5-5";
 const ownLine = (id, timestamp) => line(id, timestamp, OWN_MODEL).replace('"sessionId":"s"', '"sessionId":"own"');
 async function computerWithFailedRequest(t, more, failedRequestsCounted) {
-  const [sent, first, own, failed, last] = [60, 51, 50.95, 50, 49].map(hours => ago(hours * HOUR));
+  const [sent, first, own, failed, last] = [80, 75, 74.95, 74, 49].map(hours => ago(hours * HOUR));
   const fixture = await computer(t, { ...more, "sent.jsonl": line("sent", sent), "own.jsonl": ownLine("own", own) },
     { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" }, coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: hashWatermark("sent:r"),
       otherComputers: [[{ end: last, failedRequestsCounted, messages: 3, start: first }]] } });
@@ -414,7 +414,7 @@ for (const [counted, isUploaded] of [[true, true], [false, false], [undefined, f
 
 for (const isFaster of [false, true]) {
   test(`a message that maybe went up takes no session and no hours from the others${isFaster ? ", also after a faster sync" : ""}`, async t => {
-    const [mid, before] = [55, 51.05].map(hours => ago(hours * HOUR));
+    const [mid, before] = [77, 75.05].map(hours => ago(hours * HOUR));
     const { faster, uploads } = await computerWithFailedRequest(t,
       { "before.jsonl": ownLine("before", before), ...(isFaster && { "mid.jsonl": line("mid", mid) }) }, false);
     if (isFaster) faster.push({ dailyBuckets: [], windowEnd: mid, windowEndKey: hashWatermark("mid:r"), windowStart: mid });
@@ -430,8 +430,24 @@ test("--since does not go past a message that maybe went up", async t => {
   const daysAgo = days => new Date(Date.now() - days * 24 * HOUR).toLocaleDateString("sv-SE");
   await assert.rejects(runSync({ since: daysAgo(1) }), /unsent records before --since/);
   assert.equal(uploads.length, 0);
-  await runSync({ since: daysAgo(3) });
+  await runSync({ since: daysAgo(4) });
   assert.deepEqual(uploads.map(upload => [upload.windowStart, upload.windowEnd]), [[sent, sent]]);
+});
+
+// A normal sync could not send anything first.
+test("--since does not ask for another sync when only messages that maybe went up are left", async t => {
+  const newer = ago(49.5 * HOUR);
+  const { uploads } = await computerWithFailedRequest(t, { "newer.jsonl": ownLine("newer", newer) }, false);
+  await runSync({ since: new Date(newer).toLocaleDateString("sv-SE") });
+  assert.equal(uploads.length, 0);
+  assert.match(leftOut()[1], /^left out 2 messages that may be on the site already/);
+});
+
+test("--since uploads nothing when all unsent usage is older", async t => {
+  const [older, failed] = [50, 1].map(hours => ago(hours * HOUR));
+  const { uploads } = await computer(t, { "a.jsonl": line("older", older) + line("failed", failed, "<synthetic>", "stop_sequence") });
+  await runSync({ since: new Date(failed).toLocaleDateString("sv-SE") });
+  assert.equal(uploads.length, 0);
 });
 
 // The next sync is of a second log folder. Returns its project folder.
