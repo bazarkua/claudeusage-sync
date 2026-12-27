@@ -94,7 +94,9 @@ function writeMachineFiles(id: string, current: string) {
   }
 }
 
-const OTHER_COMPUTER = "This sync folder belongs to another computer. Use a separate CLAUDEUSAGE_CONFIG_DIR and link this device before syncing.";
+const otherComputer = () => new Error("This sync folder belongs to another computer. If you moved your files to this one, " +
+  `delete ${configDir()} and run npx claudeusage-sync again. If both computers share this folder, set another ` +
+  "CLAUDEUSAGE_CONFIG_DIR on this one.");
 
 export function getMachineId(persist = true, useLegacy = false): string {
   const stored = readLocalFile(resolve(configDir(), "machine-id"));
@@ -102,7 +104,7 @@ export function getMachineId(persist = true, useLegacy = false): string {
   const legacy = legacyMachineId();
   const platform = machineOwner();
   if (stored !== undefined && !/^[a-f0-9]{64}$/.test(stored)) {
-    throw new Error(OTHER_COMPUTER);
+    throw otherComputer();
   }
   // A failed lookup can neither check nor bind the owner, so this run keeps the
   // saved id, or the hostname id as 0.4.3 did, and writes nothing.
@@ -113,7 +115,7 @@ export function getMachineId(persist = true, useLegacy = false): string {
   // produce it: the hostname id can collide, the platform-derived id cannot.
   if ((owner === undefined && stored !== undefined && stored !== systemId) ||
       (owner !== undefined && (stored === undefined || owner !== sha256(`${current}:${stored}`)))) {
-    throw new Error(OTHER_COMPUTER);
+    throw otherComputer();
   }
   const id = stored ?? (useLegacy ? legacy : systemId);
   if (persist && owner === undefined) writeMachineFiles(id, current);

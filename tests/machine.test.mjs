@@ -25,7 +25,7 @@ test("a machine file copied from another computer cannot silently reuse its wind
   getMachineId();
   assert.match((await readFile(join(dir, "machine-owner"), "utf8")).trim(), /^[a-f0-9]{64}$/);
   await writeFile(join(dir, "machine-owner"), "0".repeat(64));
-  assert.throws(() => getMachineId(), /another computer/);
+  assert.throws(() => getMachineId(), ({ message }) => /another computer/.test(message) && message.includes(`delete ${dir} and`));
 });
 
 test("a full disk leaves no half machine file, and an empty one from an older version counts as missing",
