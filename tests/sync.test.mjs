@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import childProcess, { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { buildPayload, latestWatermark } from "../dist/aggregate/payload.js";
 import { postIngest } from "../dist/api/ingest-client.js";
+import { runDeviceFlow } from "../dist/auth/device-flow.js";
 import { getMachineId, pinMachineId } from "../dist/auth/machine.js";
 import { cursorAfterProbe, latestUploadTime, parseSince, splitRecords, withoutFutureRecords } from "../dist/commands/sync.js";
 import { computeHoursActive } from "../dist/parse/hours.js";
@@ -139,14 +143,53 @@ test("the machine id is stored once and survives a hostname change", async () =>
   }
 });
 
-test("a refusal for a missing plan shows the server's sentence, any other refusal its status", async (t) => {
+test("a refusal for a missing plan shows the server's sentence, any other refusal its status and no page", async (t) => {
+  const unreadable = "The site sent an answer that this version cannot read. Try again in a few minutes, or run npx claudeusage-sync@latest.";
   const replies = [
-    ['{"error":"billing_required","detail":"Syncing needs a plan."}', "Syncing needs a plan."],
-    ['{"error":"other"}', 'ingest failed: 403 {"error":"other"}'],
-    ["<html>blocked</html>", "ingest failed: 403 <html>blocked</html>"],
+    [403, '{"error":"billing_required","detail":"Syncing needs a plan."}', "Syncing needs a plan."],
+    [403, '{"error":"other"}', 'ingest failed: 403 {"error":"other"}'],
+    [403, "<html>blocked</html>", "ingest failed: 403"],
+    [502, "<html>bad gateway</html>", "ingest failed: 502. The site has a problem, try again in a few minutes."],
+    [200, "<html>sign in to the hotel</html>", unreadable],
+    [200, '{"hello":1}', unreadable],
   ];
-  for (const [body, message] of replies) {
-    t.mock.method(globalThis, "fetch", async () => new Response(body, { status: 403 }));
+  const mock = t.mock.method(globalThis, "fetch");
+  for (const [status, body, message] of replies) {
+    mock.mock.mockImplementationOnce(async () => new Response(body, { status }));
     await assert.rejects(postIngest("http://localhost", "token", {}), { message });
   }
+});
+
+test("without a connection the program says what to do", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "claudeusage-offline-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const server = createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: fileURLToPath(new URL("fixtures/claude", import.meta.url)), CLAUDEUSAGE_API: `http://127.0.0.1:${port}`,
+    CLAUDEUSAGE_CONFIG_DIR: root, HOME: root, HTTPS_PROXY: "http://proxy", NODE_USE_ENV_PROXY: "", USERPROFILE: root };
+  const { status, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../bin/cli.js", import.meta.url)), "--token", `cu_live_${"a".repeat(48)}`], { encoding: "utf8", env });
+  assert.equal(status, 1);
+  assert.match(stderr, /Cannot reach the site \(ECONNREFUSED\)\. Check your internet connection and run the same command again\. .*NODE_USE_ENV_PROXY=1/);
+});
+
+test("a sign-in goes on when the connection or the site is away for a moment", async (t) => {
+  t.mock.method(childProcess, "spawn", () => { throw new Error("no browser in tests"); });
+  t.mock.method(console, "log", () => {});
+  const start = { deviceCode: "d", expiresIn: 60, interval: 1, userCode: "c", verificationUri: "http://localhost", verificationUriComplete: "http://localhost" };
+  const approved = { status: "approved", token: `cu_live_${"a".repeat(48)}`, userId: "member", username: null };
+  const answers = [
+    (response) => response.writeHead(429, { "retry-after": "40" }).end(),
+    (response) => response.end(JSON.stringify(start)),
+    (response) => response.destroy(),
+    (response) => response.writeHead(502).end("<html>"),
+    (response) => response.end(JSON.stringify(approved)),
+  ];
+  const server = createServer((_, response) => answers.shift()(response));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const apiBase = `http://127.0.0.1:${server.address().port}`;
+  await assert.rejects(runDeviceFlow(apiBase), /Try again in 40s/);
+  assert.equal((await runDeviceFlow(apiBase)).token, approved.token);
 });

@@ -91,9 +91,39 @@ export class IngestConflict extends Error {
 }
 
 // Whether the server could not be reached: no internet, or no answer in time.
-export function isOffline(error: unknown): boolean {
+export function isOffline(error: unknown): error is Error {
   return error instanceof Error &&
     (error.name === "TimeoutError" || (error instanceof TypeError && /^(fetch failed|terminated)$/.test(error.message)));
+}
+
+// What to do when the server could not be reached.
+export function offlineText({ cause }: Error): string {
+  const { code } = (cause ?? {}) as NodeJS.ErrnoException;
+  const { HTTPS_PROXY, https_proxy = HTTPS_PROXY, NODE_USE_ENV_PROXY } = process.env;
+  return `Cannot reach the site (${code ?? "no answer in time"}). Check your internet connection and run the same command again.` +
+    (https_proxy && !NODE_USE_ENV_PROXY ? " Node.js uses your proxy only when you also set NODE_USE_ENV_PROXY=1." : "");
+}
+
+// The text of a refusal. An error page from a proxy or a host is no help in a terminal.
+async function refusalText(response: Response): Promise<string> {
+  const text = await response.text().catch(() => "");
+  return text.trimStart().startsWith("<") ? "" : text;
+}
+
+export function failed(what: string, { status }: Response, text = ""): Error {
+  return new Error(`${what} failed: ${status}${text && ` ${text}`}` +
+    (status >= 500 ? ". The site has a problem, try again in a few minutes." : ""));
+}
+
+// A guest network or a host can answer with a page of its own.
+export async function readAnswer<T>(response: Response, schema: z.ZodType<T>): Promise<T> {
+  const text = await response.text();
+  try {
+    return schema.parse(JSON.parse(text));
+  } catch (error) {
+    throw new Error("The site sent an answer that this version cannot read. Try again in a few minutes, or run npx claudeusage-sync@latest.",
+      { cause: error });
+  }
 }
 
 function parseBody(text: string): { error?: unknown; detail?: unknown } {
@@ -145,16 +175,16 @@ export async function postIngest(
   }
 
   if (!response.ok) {
-    const text = await response.text().catch(() => "");
+    const text = await refusalText(response);
     // Without a plan the server sends one sentence for the user to read.
     if (response.status === 403) {
       const { error, detail } = parseBody(text);
       if (error === "billing_required" && typeof detail === "string") throw new PlanRequired(detail);
     }
-    throw new Error(`ingest failed: ${response.status} ${text}`);
+    throw failed("ingest", response, text);
   }
 
-  return ingestResponseSchema.parse(await response.json());
+  return readAnswer(response, ingestResponseSchema);
 }
 
 const detailResponseSchema = z.object({ correctedDays: z.number() });
@@ -173,8 +203,8 @@ export async function postMissingDetail(
     method: "POST",
     signal: AbortSignal.timeout(UPLOAD_LIMIT_MS),
   });
-  if (!response.ok) throw new Error(`price detail failed: ${response.status}`);
-  return detailResponseSchema.parse(await response.json()).correctedDays;
+  if (!response.ok) throw failed("price detail", response);
+  return (await readAnswer(response, detailResponseSchema)).correctedDays;
 }
 
 // Read-only probe of what the server already has for this account/machine, used to
@@ -206,14 +236,10 @@ export async function getCoverage(
     throw new RateLimited(Number.isFinite(retryAfterSec) ? retryAfterSec : 60);
   }
 
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    // An error page from a proxy or a host is no help in a terminal.
-    throw new Error(`coverage failed: ${response.status}${text.trimStart().startsWith("<") ? "" : ` ${text}`}`);
-  }
+  if (!response.ok) throw failed("coverage", response, await refusalText(response));
 
   return {
-    ...coverageResponseSchema.parse(await response.json()),
+    ...await readAnswer(response, coverageResponseSchema),
     serverNow: Date.parse(response.headers.get("date") ?? ""),
   };
 }

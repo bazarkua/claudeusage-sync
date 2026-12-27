@@ -2,7 +2,7 @@ import chalk from "chalk";
 import open from "open";
 import { z } from "zod";
 
-import { ANSWER_LIMIT_MS } from "../api/ingest-client.js";
+import { ANSWER_LIMIT_MS, failed, isOffline, readAnswer } from "../api/ingest-client.js";
 import { readPackageInfo } from "../package.js";
 import {
   computeHostnameHash,
@@ -62,11 +62,14 @@ export async function runDeviceFlow(apiBase: string): Promise<DeviceIdentity> {
     signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
   });
 
+  if (startResponse.status === 429) {
+    throw new Error(`Too many sign-ins from your network. Try again in ${startResponse.headers.get("retry-after") ?? 60}s.`);
+  }
   if (!startResponse.ok) {
-    throw new Error(`device auth start failed: ${startResponse.status}`);
+    throw failed("device auth start", startResponse);
   }
 
-  const start = startResponseSchema.parse(await startResponse.json());
+  const start = await readAnswer(startResponse, startResponseSchema);
 
   console.log("");
   console.log(chalk.bold("authorize this device — open this link:"));
@@ -93,15 +96,17 @@ export async function runDeviceFlow(apiBase: string): Promise<DeviceIdentity> {
   while (Date.now() < expiresAt) {
     await sleep(intervalMs);
 
-    const pollResponse = await fetch(`${apiBase}/api/cli/auth/poll`, {
+    // The internet or the site can be away for a moment. The approval waits on the server.
+    const answer: unknown = await fetch(`${apiBase}/api/cli/auth/poll`, {
       body: JSON.stringify({ deviceCode: start.deviceCode }),
       headers: { "content-type": "application/json" },
       method: "POST",
       signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
-    });
-    const parsed = pollResponseSchema.safeParse(
-      await pollResponse.json().catch(() => ({})),
-    );
+    })
+      .then((response) => response.status < 500 ? response.json() : undefined)
+      .catch((error: unknown) => isOffline(error) ? undefined : {});
+    if (answer === undefined) continue;
+    const parsed = pollResponseSchema.safeParse(answer);
 
     if (!parsed.success) {
       spinner.fail("unexpected server response");

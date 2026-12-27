@@ -1,6 +1,7 @@
 import chalk from "chalk";
 import { Argument, Command } from "commander";
 
+import { isOffline, offlineText } from "./api/ingest-client.js";
 import { runAutoOff, runAutoOn } from "./commands/auto.js";
 import { runDoctor } from "./commands/doctor.js";
 import { runManualSync } from "./commands/manual-sync.js";
@@ -12,7 +13,8 @@ import { readPackageInfo } from "./package.js";
 const packageInfo = readPackageInfo(import.meta.url);
 
 function handleError(error: unknown): never {
-  console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(chalk.red(isOffline(error) ? offlineText(error) : message));
   process.exit(1);
 }
 
