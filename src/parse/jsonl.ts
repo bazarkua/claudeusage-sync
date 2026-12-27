@@ -138,8 +138,7 @@ function extract(parsed: unknown): RawRecord | null {
 // Memory: one block plus the longest line.
 async function* linesWith(texts: string[], filePath: string): AsyncGenerator<string> {
   const isNeeded = (line: string) => texts.some(text => line.includes(text));
-  const file = await open(filePath).catch(ignoreMissing);
-  if (!file) return;
+  const file = await open(filePath).catch(stopReading);
   let unfinished = "";
   const blocks: AsyncIterable<string> = file.createReadStream({ encoding: "latin1", highWaterMark: READ_BYTES });
   for await (const block of blocks) {
@@ -200,11 +199,16 @@ export async function* streamFile(filePath: string, onOpenRequest?: (time: numbe
   }
 }
 
-// Most sessions have no folder for subagents, and Claude Code can delete a folder or an old log while we
-// read. Every other problem stops the sync. When newer usage from other folders goes up, the usage that we
-// could not read is never sent.
+// Most sessions have no folder for subagents, and Claude Code can delete a folder while we read. Every
+// other problem stops the sync.
 export function ignoreMissing(error: NodeJS.ErrnoException): undefined {
-  if (error.code === "ENOENT") return undefined;
+  return error.code === "ENOENT" ? undefined : stopReading(error);
+}
+
+// When newer usage from other logs goes up, the usage in a log that we could not read is never sent. A log
+// that is gone keeps its error, because readLogs then looks for it again.
+export function stopReading(error: NodeJS.ErrnoException): never {
+  if (error.code === "ENOENT") throw error;
   throw new Error("Cannot read all Claude Code logs. Give your user access to this path and " +
     `run the same command again. ${error.message}`, { cause: error });
 }

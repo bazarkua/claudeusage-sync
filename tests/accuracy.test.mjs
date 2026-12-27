@@ -178,25 +178,29 @@ for (const [name, files, messages, text] of [
   });
 }
 
-// The log goes away right after its folder was listed, and right after its dates were read.
+// The log goes away right after its folder was listed, and right after its dates were read. A moved log goes
+// to a project that was listed before, and has older usage than the other log.
 for (const [method, target] of [["readdir", "demo"], ["stat", "gone.jsonl"]]) {
-  test(`a log that Claude Code deletes during the sync does not stop it (after ${method})`, async t => {
-    const { project, sum } = await computer(t, { "a.jsonl": line("a", ago(HOUR)), "gone.jsonl": line("b", ago(2 * HOUR)) });
-    const original = fs[method];
-    const mock = t.mock.method(fs, method, async (path, options) => {
-      const result = await original(path, options);
-      if (basename(path) === target) await rm(join(project, "gone.jsonl"), { force: true });
-      return result;
-    });
-    syncBuiltinESMExports();
-    try {
-      await runSync({});
-    } finally {
-      mock.mock.restore();
+  for (const [what, messages] of [["deletes", 1], ["moves", 2]]) {
+    test(`a log that somebody ${what} during the sync does not stop it, and no usage is lost (after ${method})`, async t => {
+      const { project, sum } = await computer(t, { "a.jsonl": line("a", ago(HOUR)), "gone.jsonl": line("b", ago(2 * HOUR)), "../a-listed/c.txt": "" });
+      const gone = join(project, "gone.jsonl");
+      const original = fs[method];
+      const mock = t.mock.method(fs, method, async (path, options) => {
+        const result = await original(path, options);
+        if (basename(path) === target) await (what === "moves" ? rename(gone, join(project, "../a-listed/b.jsonl")) : rm(gone)).catch(() => {});
+        return result;
+      });
       syncBuiltinESMExports();
-    }
-    assert.equal(sum("messageCount"), 1);
-  });
+      try {
+        await runSync({});
+      } finally {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal(sum("messageCount"), messages);
+    });
+  }
 }
 
 test("a folder or a file that can't be read stops the sync, so that its usage is not skipped", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async t => {
