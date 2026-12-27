@@ -98,9 +98,9 @@ export function isOffline(error: unknown): error is Error {
 
 // What to do when the server could not be reached.
 export function offlineText({ cause }: Error): string {
-  const { code } = (cause ?? {}) as NodeJS.ErrnoException;
+  const { code, message } = (cause ?? {}) as Partial<NodeJS.ErrnoException>;
   const { HTTPS_PROXY, https_proxy = HTTPS_PROXY, NODE_USE_ENV_PROXY } = process.env;
-  return `Cannot reach the site (${code ?? "no answer in time"}). Check your internet connection and run the same command again.` +
+  return `Cannot reach the site (${code ?? message ?? "no answer in time"}). Check your internet connection and run the same command again.` +
     (https_proxy && !NODE_USE_ENV_PROXY ? " Node.js uses your proxy only when you also set NODE_USE_ENV_PROXY=1." : "");
 }
 
