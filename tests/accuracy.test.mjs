@@ -9,6 +9,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 import { buildPayload, hashWatermark } from "../dist/aggregate/payload.js";
 import { detailPieces } from "../dist/aggregate/price-detail.js";
@@ -387,9 +388,12 @@ test("what another computer had not uploaded when its logs were copied goes up o
 
 // Another computer uploaded three messages between 51 and 49 hours ago. Here are two of them with a failed
 // request, and a message from that time in an older file.
+const leftOut = () => console.log.mock.calls.map(call => stripVTControlCharacters(call.arguments[0])).filter(text => text.startsWith("left out"));
+const OWN_MODEL = "claude-opus-5-5";
+const ownLine = (id, timestamp) => line(id, timestamp, OWN_MODEL).replace('"sessionId":"s"', '"sessionId":"own"');
 async function computerWithFailedRequest(t, more, failedRequestsCounted) {
-  const [sent, first, own, failed, last] = [60, 51, 50.5, 50, 49].map(hours => ago(hours * HOUR));
-  const fixture = await computer(t, { ...more, "sent.jsonl": line("sent", sent), "own.jsonl": line("own", own).replace('"sessionId":"s"', '"sessionId":"own"') },
+  const [sent, first, own, failed, last] = [60, 51, 50.95, 50, 49].map(hours => ago(hours * HOUR));
+  const fixture = await computer(t, { ...more, "sent.jsonl": line("sent", sent), "own.jsonl": ownLine("own", own) },
     { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" }, coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: hashWatermark("sent:r"),
       otherComputers: [[{ end: last, failedRequestsCounted, messages: 3, start: first }]] } });
   await setTimeout(20);
@@ -403,6 +407,20 @@ for (const [counted, isUploaded] of [[true, true], [false, false], [undefined, f
     const { own, uploads } = await computerWithFailedRequest(t, {}, counted);
     await runSync({});
     assert.deepEqual(uploads.map(upload => [upload.windowStart, upload.windowEnd]), isUploaded ? [[own, own]] : []);
+    assert.deepEqual(leftOut(), ["left out 2 messages that another computer of yours already uploaded",
+      ...isUploaded ? [] : ["left out 1 message that may be on the site already: another computer of yours uploaded usage from the same time"]]);
+  });
+}
+
+for (const isFaster of [false, true]) {
+  test(`a message that maybe went up takes no session and no hours from the others${isFaster ? ", also after a faster sync" : ""}`, async t => {
+    const [mid, before] = [55, 51.05].map(hours => ago(hours * HOUR));
+    const { faster, uploads } = await computerWithFailedRequest(t,
+      { "before.jsonl": ownLine("before", before), ...(isFaster && { "mid.jsonl": line("mid", mid) }) }, false);
+    if (isFaster) faster.push({ dailyBuckets: [], windowEnd: mid, windowEndKey: hashWatermark("mid:r"), windowStart: mid });
+    await runSync({});
+    const { perModel, sessionCount } = uploads.at(-1).dailyBuckets[0];
+    assert.deepEqual([uploads.at(-1).windowEnd, sessionCount, perModel[OWN_MODEL].hoursActive], [before, 1, 0]);
   });
 }
 

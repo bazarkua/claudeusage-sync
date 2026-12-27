@@ -134,6 +134,13 @@ export function splitRecords(records: RawRecord[], cursor?: Cursor, elsewhere: R
   return { selected, sent: [...counted.values()] };
 }
 
+// The usage without the messages that maybe went up before. They stay out, but they are not in the sent
+// ones that splitRecords returns, because maybe no computer uploaded them. So they take no session and no
+// active hours from the messages that do go up, and --since stops at them.
+function without(unsent: RawRecord[], unsure: ReadonlySet<string>): RawRecord[] {
+  return unsent.filter(row => !unsure.has(recordWatermarkKey(row)));
+}
+
 // The latest time a record may have and still be uploaded. When this computer's clock is fast, that is
 // the server's time: the next sync starts after the newest uploaded record, and once the clock is
 // right again, new records would have an earlier time and look sent. The server gives its time in
@@ -606,18 +613,21 @@ async function syncAccount(
   // recognize an earlier upload when this computer's clock is now too slow.
   const { held, uploadable } = uploadableRecords(complete, latestUploadTime(Date.now(), coverage.serverNow));
   const { copiedAt, unsure, uploaded } = uploadedElsewhere(records, otherComputers);
-  const elsewhere = new Set([...uploaded, ...unsure]);
   const start = cursorAfterProbe(config, coverage);
-  let { selected, sent } = splitRecords(uploadable, start, elsewhere);
-  const copied = elsewhere.size ? splitRecords(uploadable, start).selected.length - selected.length : 0;
+  let { selected: unsent, sent } = splitRecords(uploadable, start, uploaded);
+  let selected = without(unsent, unsure);
+  const copied = uploaded.size ? splitRecords(uploadable, start).selected.length - unsent.length : 0;
   if (copied) {
     console.log(`left out ${copied} ${copied === 1 ? "message" : "messages"} that another computer of yours already uploaded`);
+  }
+  const maybeCopied = unsent.length - selected.length;
+  if (maybeCopied) {
+    console.log(chalk.yellow(`left out ${maybeCopied} ${maybeCopied === 1 ? "message" : "messages"} that may be on the site already: ` +
+      "another computer of yours uploaded usage from the same time"));
   }
   if (options.since) {
     const cutoff = parseSince(options.since);
     const isInRange = (row: RawRecord) => Date.parse(row.timestamp) >= cutoff;
-    // Maybe no computer uploaded the unsure ones, so they count as unsent here.
-    const { selected: unsent } = splitRecords(uploadable, start, uploaded);
     if (unsent.some(isInRange) && !unsent.every(isInRange)) {
       throw new Error("There are unsent records before --since. Run a normal sync first.");
     }
@@ -648,7 +658,8 @@ async function syncAccount(
         config.lastSyncMessageId = confirmed.lastSyncMessageId;
         if (!options.token) await saveProgress(config);
       }
-      ({ selected, sent } = splitRecords(uploadable, config, elsewhere));
+      ({ selected: unsent, sent } = splitRecords(uploadable, config, uploaded));
+      selected = without(unsent, unsure);
       if (options.since) {
         const cutoff = parseSince(options.since);
         selected = selected.filter(row => Date.parse(row.timestamp) >= cutoff);
