@@ -1,6 +1,6 @@
 import type { UploadedDay } from "../api/ingest-client.js";
 import { dedupe, recordWatermarkKey } from "../parse/dedupe.js";
-import type { RawRecord } from "../parse/jsonl.js";
+import { FAILED_REQUEST_MODEL, type RawRecord } from "../parse/jsonl.js";
 import { byFolder } from "./log-folders.js";
 
 // A copy can lack some messages of a day, for example when a log was deleted by hand.
@@ -71,6 +71,10 @@ function copiedMessages(records: RawRecord[], computers: UploadedDay[][]): { cop
         const arrivedLater = inside.filter(row => (row.file?.changedAt ?? Infinity) >= arrived);
         const theirs = arrivedLater.length >= count ? arrivedLater : inside;
         add(theirs, theirs.length <= count / NEARLY_ALL);
+        // Versions before 0.5.0 counted failed requests as messages, later ones don't, and the server doesn't
+        // tell which one made the upload. So when the count agrees only with the failed requests here, a
+        // message in an older file can be from the upload too.
+        if (arrivedLater.filter(row => row.model !== FAILED_REQUEST_MODEL).length < count) add(inside, false);
         copiedAt = Math.min(copiedAt, arrived);
       } else if (first && copiedDayBefore) {
         // The copy was made during this day, and the other computer was used after it.

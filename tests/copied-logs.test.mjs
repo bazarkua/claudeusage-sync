@@ -6,13 +6,16 @@ import { splitRecords } from "../dist/commands/sync.js";
 // "05T10" is 10:00 UTC on 5 December.
 const at = time => `2026-12-${time}:00:00.000Z`;
 
-// One message for each time, all in the session "name", whose log was last changed at `changed`.
+// One message for each time, all in the session "name", whose log was last changed at `changed`. That is
+// also when it came to this computer, unless writtenHere says that it was made here.
 function session(name, changed, ...times) {
-  const file = { changedAt: Date.parse(at(changed)), isSubagent: false };
+  const file = { arrivedAt: Date.parse(at(changed)), changedAt: Date.parse(at(changed)), isSubagent: false };
   return times.map(time => ({ cacheCreate1hTokens: 0, cacheCreateTokens: 0, cacheReadTokens: 0, fast: false, file,
     inputTokens: 1, longPrompt: false, messageId: `${name}-${time}`, model: "claude-opus-4-8", outputTokens: 1,
     requestId: "request", sessionId: name, timestamp: at(time) }));
 }
+const writtenHere = rows => rows.map(row => ({ ...row, file: { ...row.file, arrivedAt: Date.parse(rows[0].timestamp) } }));
+const failed = rows => rows.map(row => ({ ...row, model: "<synthetic>" }));
 const day = (start, end, messages) => ({ end: at(end), messages, start: at(start) });
 
 // What the other computer uploaded on three days. The logs were copied on the 7th at 12:00.
@@ -36,6 +39,25 @@ const cases = [
     [...copy("07T12"), ...session("own", "08T09", "06T10").map(row => ({ ...row, file: { ...row.file, folder: "work" } }))], uploaded, ["own-06T10"]],
   ["usage from before the copy on the same day stays when the other files hold the whole upload",
     [...copy("07T12"), ...session("own", "06T10", "06T10")], uploaded, ["own-06T10"]],
+  ["a failed request here does not stand in for a message that the computer with the copy uploaded",
+    [...writtenHere(session("early", "06T09", "06T09")),
+      ...writtenHere([...session("late", "06T11", "06T08", "06T11"), ...failed(session("late", "06T11", "06T10"))])],
+    [day("06T08", "06T11", 3)], []],
+  // A version before 0.5.0 counted the failed request, so "own" was never sent. But a later version that had
+  // "own" from here gives the same three messages, and then it was sent.
+  ["usage from before the copy is left out when the count agrees only with a failed request",
+    [...session("copied", "07T12", "06T08", "06T11"), ...failed(session("copied", "07T12", "06T10")),
+      ...writtenHere(session("own", "06T09", "05T15", "06T09"))], [day("06T08", "06T11", 3)], ["own-05T15"]],
+  ["a failed request does not make an earlier day of a copied session look like usage of this computer",
+    [...session("copied", "06T14", "05T09", "06T09"), ...session("late", "06T14", "06T08", "06T12"),
+      ...failed(session("late", "06T14", "06T11")), ...writtenHere(session("own", "06T10", "06T10"))],
+    [day("05T08", "05T11", 3), day("06T08", "06T12", 4)], []],
+  ["a message from here that the other computer uploaded is left out when a log here was made again",
+    [...session("copied", "07T12", "06T08", "06T11"), ...writtenHere(session("sent", "06T09", "06T09")),
+      ...session("again", "06T12", "06T10")], [day("06T08", "06T11", 3)], []],
+  ["usage from before the copy is left out when copying took a moment and nobody can tell whose it is",
+    [...session("early", "07T11", "06T09"), ...session("late", "07T12", "06T08", "06T11"),
+      ...writtenHere(session("own", "06T10", "06T10"))], [day("06T08", "06T11", 3)], []],
   ["when nobody can tell whose message it is, only the copied day is left out and not the whole session",
     [...copy("07T12"), ...session("own", "08T09", "05T15", "06T10")], uploaded, ["own-05T15"]],
   ["a single copied session is left out, and the rest of the day is not",
@@ -48,7 +70,8 @@ const cases = [
 
 for (const [name, records, days, expected] of cases) {
   test(name, () => {
-    const { selected } = splitRecords(records, undefined, uploadedElsewhere(records, [days]).uploaded);
+    const usage = records.filter(row => row.model !== "<synthetic>");
+    const { selected } = splitRecords(usage, undefined, uploadedElsewhere(records, [days]).uploaded);
     assert.deepEqual(selected.map(row => row.messageId), expected);
   });
 }
