@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { access, readFile, readdir, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -26,6 +27,19 @@ test("a machine file copied from another computer cannot silently reuse its wind
   await writeFile(join(dir, "machine-owner"), "0".repeat(64));
   assert.throws(() => getMachineId(), /another computer/);
 });
+
+test("a full disk leaves no half machine file, and an empty one from an older version counts as missing",
+  { skip: process.platform === "win32" }, async t => {
+    const dir = await home(t);
+    const code = `import(${JSON.stringify(new URL("../dist/auth/machine.js", import.meta.url).href)}).then(({ getMachineId }) => getMachineId())`;
+    // With this limit a file can be made, but nothing can be written into it.
+    const { status, stderr } = spawnSync("/bin/sh", ["-c", 'ulimit -f 0; exec "$0" -e "$1"', process.execPath, code], { encoding: "utf8" });
+    assert.notEqual(status, 0, stderr);
+    assert.deepEqual(await readdir(dir), []);
+    await writeFile(join(dir, "machine-id"), "");
+    const id = getMachineId();
+    assert.equal((await readFile(join(dir, "machine-id"), "utf8")).trim(), id);
+  });
 
 test("preview and token runs leave no machine file", async t => {
   const dir = await home(t);

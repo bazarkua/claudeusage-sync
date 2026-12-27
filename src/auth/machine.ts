@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { resolve } from "node:path";
 
@@ -12,9 +12,10 @@ function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+// An empty file counts as missing. Versions before 0.6.3 could leave one on a full disk.
 function readLocalFile(path: string): string | undefined {
   try {
-    return readFileSync(path, "utf8").trim();
+    return readFileSync(path, "utf8").trim() || undefined;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -80,19 +81,27 @@ export function systemMachineId() {
 // copied from another computer on its own.
 function writeMachineFiles(id: string, current: string) {
   mkdirSync(configDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(resolve(configDir(), "machine-id"), id + "\n", { mode: 0o600 });
-  writeFileSync(resolve(configDir(), "machine-owner"), sha256(`${current}:${id}`) + "\n", { mode: 0o600 });
+  const files = { "machine-id": id, "machine-owner": sha256(`${current}:${id}`) };
+  const temporary = (name: string) => resolve(configDir(), `${name}.${process.pid}.tmp`);
+  try {
+    // Both texts are on the disk before one of them gets its name. A full disk that leaves only a part
+    // would look like a folder from another computer.
+    for (const [name, text] of Object.entries(files)) writeFileSync(temporary(name), text + "\n", { mode: 0o600 });
+    for (const name of Object.keys(files)) renameSync(temporary(name), resolve(configDir(), name));
+  } catch (error) {
+    for (const name of Object.keys(files)) rmSync(temporary(name), { force: true });
+    throw error;
+  }
 }
 
 const OTHER_COMPUTER = "This sync folder belongs to another computer. Use a separate CLAUDEUSAGE_CONFIG_DIR and link this device before syncing.";
 
 export function getMachineId(persist = true, useLegacy = false): string {
-  const file = resolve(configDir(), "machine-id");
-  const stored = readLocalFile(file);
+  const stored = readLocalFile(resolve(configDir(), "machine-id"));
   const owner = readLocalFile(resolve(configDir(), "machine-owner"));
   const legacy = legacyMachineId();
   const platform = machineOwner();
-  if (existsSync(file) && !stored?.match(/^[a-f0-9]{64}$/)) {
+  if (stored !== undefined && !/^[a-f0-9]{64}$/.test(stored)) {
     throw new Error(OTHER_COMPUTER);
   }
   // A failed lookup can neither check nor bind the owner, so this run keeps the
