@@ -587,12 +587,13 @@ async function syncAccount(
         own.push(...(await getCoverage(apiBase, token, id, { allUploads: true })).ownUploads ?? []);
       }
       coverage = all;
-      const { copiedAt, uploaded } = uploadedElsewhere(records, all.otherComputers);
+      const { copiedAt, unsure: maybeCopied, uploaded } = uploadedElsewhere(records, all.otherComputers);
       const isBefore = coveredBy(confirmedCursor(records, all, config), new Set());
       const { uploadable } = uploadableRecords({ ...complete, records: records.filter(isBefore) }, Infinity);
       const { sent: sentBefore, unsure } = sentBy(own, all.otherComputers.flat(), proof);
-      const maybeSent = new Set([...uploaded, ...unsure]);
-      let { selected, sent } = splitRecords(uploadable, undefined, new Set([...sentBefore, ...maybeSent]));
+      const maybeSent = new Set([...uploaded, ...unsure, ...maybeCopied]);
+      let { selected, sent } = splitRecords(uploadable, undefined, new Set([...sentBefore, ...uploaded, ...unsure]));
+      selected = without(selected, maybeCopied);
       const isLeftOut = (key: string) => maybeSent.has(key) && !sentBefore.has(key);
       const leftOut = dedupe(uploadable).filter(row => isLeftOut(recordWatermarkKey(row)));
       if (leftOut.length) {

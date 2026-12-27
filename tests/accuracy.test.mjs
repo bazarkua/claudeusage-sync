@@ -484,6 +484,24 @@ test("usage of a third log folder that had to be left out goes up when its time 
   assert.equal(sum("messageCount"), 6);
 });
 
+test("a copied message stays out of an older upload when another log folder fits the upload of the other computer", async t => {
+  // All messages are newer than their files, so the CLI takes them for usage of this computer.
+  const [first, theirs, own, failed, last, sent] = [1, 2, 3, 4, 5, 40].map(hours => ago(-hours * HOUR));
+  // The other computer uploaded "first", "theirs" and "last".
+  const { project, uploads } = await computer(t, { "older.jsonl": ownLine("theirs", theirs) + ownLine("own", own) },
+    { checkpoint: { lastSyncAt: sent, lastSyncMessageId: "sent:r" }, coverage: { hasData: true, machineWindowEnd: sent, machineWindowKey: hashWatermark("sent:r"),
+      otherComputers: [[{ end: last, messages: 3, start: first }]] } });
+  uploads.push({ dailyBuckets: [{ perModel: { [MODEL]: { messageCount: 1 } } }], windowEnd: sent, windowStart: sent });
+  await setTimeout(20);
+  await writeFile(join(project, "copied.jsonl"), line("first", first) + line("failed", failed, "<synthetic>", "stop_sequence") + line("last", last));
+  await writeFile(join(await secondFolder(), "two.jsonl"), line("first", first) + line("own", own) + line("last", last) + line("sent", sent));
+  await saveSyncedFolders(await readConfig(), new Map([[join(process.env.HOME, ".claude", "projects"), null]]));
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 50 * HOUR });
+  await runSync({});
+  assert.equal(uploads.length, 1);
+  assert.deepEqual(leftOut(), ["left out 1 older message that may be on the site already: an earlier upload has usage from the same time"]);
+});
+
 test("a second log folder stays known when the sync stops after the server took its usage", async t => {
   const [a, b, c, d] = [20, 9, 5, 4].map(hours => ago(hours * HOUR));
   const { faster, uploads } = await computer(t, { "one.jsonl": line("a", a) });
