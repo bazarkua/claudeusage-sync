@@ -265,6 +265,7 @@ Mostly for CI and local testing:
 | `CLAUDEUSAGE_API`        | Override the API base URL (default `https://www.claudeusage.com`). Use a separate config directory per server. |
 | `CLAUDE_CONFIG_DIR`      | Override the Claude config directory; the CLI reads `<dir>/projects`. Default `~/.claude`. See [Several Claude Code folders](#several-claude-code-folders). |
 | `CLAUDEUSAGE_CONFIG_DIR` | Override where the CLI stores its own config (default `~`, i.e. `~/.claudeusage`). |
+| `NODE_USE_ENV_PROXY`     | Set it to `1` next to `HTTPS_PROXY` when your network needs a proxy. Node.js reads it, from 22.21 and 24.0 on. |
 
 ### Several Claude Code folders
 
