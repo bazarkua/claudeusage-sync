@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import { access, readFile, readdir, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { writeConfig } from "../dist/auth/config.js";
-import { getMachineId } from "../dist/auth/machine.js";
+import { getMachineId, legacyMachineId } from "../dist/auth/machine.js";
 import { runSync } from "../dist/commands/sync.js";
 
 async function home(t) {
@@ -40,6 +42,28 @@ test("a full disk leaves no half machine file, and an empty one from an older ve
     const id = getMachineId();
     assert.equal((await readFile(join(dir, "machine-id"), "utf8")).trim(), id);
   });
+
+// A member of 0.4.3 keeps the id of the hostname. Without its owner file it looks like another computer.
+for (const refused of [1, 2]) {
+  test(`both machine files are there when Windows refuses rename ${refused}`, async t => {
+    const dir = await home(t);
+    const original = fs.renameSync;
+    let count = 0;
+    const mock = t.mock.method(fs, "renameSync", (from, to) => {
+      if (++count === refused) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      original(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(getMachineId(true, true), legacyMachineId());
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(getMachineId(), legacyMachineId());
+    assert.deepEqual((await readdir(dir)).sort(), ["machine-id", "machine-owner"]);
+  });
+}
 
 test("preview and token runs leave no machine file", async t => {
   const dir = await home(t);
@@ -241,7 +265,6 @@ test("a server receipt at the checkpoint can include another message at the same
 });
 
 test("regular sync learns the old hostname id on upgrade", async t => {
-  const { legacyMachineId } = await import("../dist/auth/machine.js");
   await syncFixture(t, [row(1)], row(1).timestamp);
   await runSync({});
   assert.equal(getMachineId(), legacyMachineId());
@@ -342,7 +365,7 @@ async function machinesFixture(t, rows, config, windows, overlapAt) {
 
 test("a later window under the other machine id is not uploaded again", async t => {
   const { hashWatermark } = await import("../dist/aggregate/payload.js");
-  const { legacyMachineId, systemMachineId } = await import("../dist/auth/machine.js");
+  const { systemMachineId } = await import("../dist/auth/machine.js");
   const { posts, token } = await machinesFixture(t, [row(1), row(2)], {}, {
     [systemMachineId()]: { end: row(1).timestamp, key: hashWatermark("1:") },
     [legacyMachineId()]: { end: row(2).timestamp, key: hashWatermark("2:") },
@@ -353,7 +376,6 @@ test("a later window under the other machine id is not uploaded again", async t 
 
 test("an upload under the other machine id keeps that id after a rename", async t => {
   const { hashWatermark } = await import("../dist/aggregate/payload.js");
-  const { legacyMachineId } = await import("../dist/auth/machine.js");
   const legacy = legacyMachineId();
   const { dir, posts } = await machinesFixture(t, [row(1), row(2)], { lastSyncAt: row(1).timestamp },
     { [legacy]: { end: row(1).timestamp, key: hashWatermark("1:") } });
@@ -365,7 +387,6 @@ test("an upload under the other machine id keeps that id after a rename", async 
 
 test("a saved message key confirmed by the server still opens its instant", async t => {
   const { hashWatermark } = await import("../dist/aggregate/payload.js");
-  const { legacyMachineId } = await import("../dist/auth/machine.js");
   const at = row(1).timestamp;
   const { posts } = await machinesFixture(t, [{ ...row(1, "b"), timestamp: at }],
     { lastSyncAt: at, lastSyncMessageId: "a:" }, { [legacyMachineId()]: { end: at, key: hashWatermark("a:") } });
@@ -381,7 +402,7 @@ const sent = posts => posts.flatMap(p => p.dailyBuckets.flatMap(d => Object.valu
 
 test("equal times under two machine ids continue after the later message key", async t => {
   const { hashWatermark } = await import("../dist/aggregate/payload.js");
-  const { legacyMachineId, systemMachineId } = await import("../dist/auth/machine.js");
+  const { systemMachineId } = await import("../dist/auth/machine.js");
   const T = at(12).timestamp;
   const { posts } = await machinesFixture(t, [at(12, "a"), at(12, "b"), at(12, "c")], {}, {
     [systemMachineId()]: { end: T, key: hashWatermark("a:") },
@@ -393,7 +414,7 @@ test("equal times under two machine ids continue after the later message key", a
 
 test("nothing pending locally still checks the other machine id", async t => {
   const { hashWatermark } = await import("../dist/aggregate/payload.js");
-  const { legacyMachineId, systemMachineId } = await import("../dist/auth/machine.js");
+  const { systemMachineId } = await import("../dist/auth/machine.js");
   const { posts } = await machinesFixture(t, [at(12, "a"), at(12, "b")], { lastSyncAt: at(12).timestamp }, {
     [systemMachineId()]: { end: at(12).timestamp, key: hashWatermark("a:") },
     [legacyMachineId()]: { end: at(13).timestamp, key: null },
@@ -419,7 +440,6 @@ test("a saved id from an earlier hostname still sees the system id's later windo
 
 test("a machine id file without its owner file is refused", async t => {
   const dir = await home(t);
-  const { legacyMachineId } = await import("../dist/auth/machine.js");
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "machine-id"), legacyMachineId() + "\n");
   assert.throws(() => getMachineId(), /another computer/);
@@ -427,7 +447,6 @@ test("a machine id file without its owner file is refused", async t => {
 
 test("a saved key confirmed only under the other machine id still opens its instant", async t => {
   const { hashWatermark } = await import("../dist/aggregate/payload.js");
-  const { legacyMachineId } = await import("../dist/auth/machine.js");
   const T = at(12).timestamp;
   const { posts } = await machinesFixture(t, [at(12, "b")], { lastSyncAt: T, lastSyncMessageId: "a:" },
     { [legacyMachineId()]: { end: T, key: hashWatermark("a:") } });
@@ -438,7 +457,6 @@ test("a saved key confirmed only under the other machine id still opens its inst
 
 test("an upgrade accepts a saved message key the server confirms after its transcript is gone", async t => {
   const { hashWatermark } = await import("../dist/aggregate/payload.js");
-  const { legacyMachineId } = await import("../dist/auth/machine.js");
   const T = at(12).timestamp;
   // A config from an older CLI: a checkpoint, no identity files.
   const { posts } = await machinesFixture(t, [at(12, "b")], { lastSyncAt: T, lastSyncMessageId: "a:" },

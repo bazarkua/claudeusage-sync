@@ -81,16 +81,26 @@ export function systemMachineId() {
 // copied from another computer on its own.
 function writeMachineFiles(id: string, current: string) {
   mkdirSync(configDir(), { recursive: true, mode: 0o700 });
-  const files = { "machine-id": id, "machine-owner": sha256(`${current}:${id}`) };
-  const temporary = (name: string) => resolve(configDir(), `${name}.${process.pid}.tmp`);
+  const files = Object.entries({ "machine-id": id, "machine-owner": sha256(`${current}:${id}`) })
+    .map(([name, text]) => {
+      const path = resolve(configDir(), name);
+      return { path, temporary: `${path}.${process.pid}.tmp`, text: text + "\n" };
+    });
   try {
     // Both texts are on the disk before one of them gets its name. A full disk that leaves only a part
     // would look like a folder from another computer.
-    for (const [name, text] of Object.entries(files)) writeFileSync(temporary(name), text + "\n", { mode: 0o600 });
-    for (const name of Object.keys(files)) renameSync(temporary(name), resolve(configDir(), name));
-  } catch (error) {
-    for (const name of Object.keys(files)) rmSync(temporary(name), { force: true });
-    throw error;
+    for (const { temporary, text } of files) writeFileSync(temporary, text, { mode: 0o600 });
+    for (const { path, temporary, text } of files) {
+      try {
+        renameSync(temporary, path);
+      } catch {
+        // Windows refuses it while a virus scanner reads the file. One file without the other would look
+        // like a folder from another computer too.
+        writeFileSync(path, text, { mode: 0o600 });
+      }
+    }
+  } finally {
+    for (const { temporary } of files) rmSync(temporary, { force: true });
   }
 }
 
