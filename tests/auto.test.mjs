@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { access, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -88,9 +89,9 @@ async function linkedComputer(t, { coverage, ingest } = {}) {
 // Runs the hook as Claude Code does: the command from the settings file, in a project folder. The
 // project's environment names another server, which must never get the token, and its PATH has no
 // Node, as in a session that the desktop app started.
-async function endSession({ claude, files }, nodeFolder = dirname(process.execPath)) {
+async function endSession({ claude, files }, nodeFolder = dirname(process.execPath), event = "SessionEnd") {
   const { hooks } = JSON.parse(await readFile(files.settings, "utf8"));
-  const [{ args, command }] = hooks.SessionEnd[0].hooks;
+  const [{ args, command }] = hooks[event][0].hooks;
   // An empty home folder: a bug here must not reach the real sign-in of whoever runs this test.
   const home = join(claude, "home");
   await mkdir(home, { recursive: true });
@@ -212,6 +213,28 @@ test("no internet is tried again after an hour, and nothing new does not hide a 
   const offline = await finished(computer);
   assert.equal(offline.lastRun.result, "offline");
   assert.ok(Math.abs(Date.parse(offline.nextAt) - Date.now() - HOUR) < 60_000);
+});
+
+test("a run that was stopped from outside is tried again after an hour, also when a session starts", async (t) => {
+  let asked;
+  const firstQuestion = new Promise((resolve) => { asked = resolve; });
+  // Silent the first time, then an answer as from a new account.
+  let isSilent = true;
+  const computer = await linkedComputer(t, { coverage: () => { asked(); return isSilent ? new Promise(() => {}) : undefined; } });
+  const run = spawn(process.execPath, [join(dirname(computer.files.state), "app", "dist", "auto", "run.js")], { stdio: "ignore" });
+  await firstQuestion;
+  run.kill("SIGKILL");
+  await once(run, "exit");
+  const { lastRun, nextAt } = await computer.readState();
+  assert.equal(lastRun.result, "unfinished");
+  assert.ok(Math.abs(Date.parse(nextAt) - Date.now() - HOUR) < 60_000);
+
+  // An hour later. The last good upload is not old, so without the stopped run this start would do nothing.
+  await utimes(computer.files.lock, new Date(at(-1)), new Date(at(-1)));
+  await writeFile(computer.files.state, JSON.stringify({ ...await computer.readState(), lastGoodAt: at(-7), nextAt: at(-0.01) }));
+  isSilent = false;
+  await endSession(computer, dirname(process.execPath), "SessionStart");
+  assert.equal((await finished(computer)).lastRun.result, "uploaded");
 });
 
 test("unlink during a background run is final", async (t) => {

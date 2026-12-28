@@ -58,8 +58,9 @@ async function run(): Promise<void> {
   if (!isDue(await readAutoState(), "end", Date.now())) return;
   const at = new Date().toISOString();
   const nextAt = (waitMs: number) => new Date(Date.now() + waitMs).toISOString();
-  // Saved before the work, so a run that crashes is not repeated at every session end.
-  await save(() => ({ lastRun: { at, result: "unfinished" }, nextAt: nextAt(RUN_GAP_MS) }));
+  // Saved before the work, so a run that crashes is not repeated at every session end. It stays when
+  // something stops the run from outside, and then the next try an hour later may well work.
+  await save(() => ({ lastRun: { at, result: "unfinished" }, nextAt: nextAt(HOUR_MS) }));
   const { result, waitMs, detail, planAllowed } = await upload().catch(outcomeOfError);
   await save((state) => ({
     lastRun: { at, result, detail },

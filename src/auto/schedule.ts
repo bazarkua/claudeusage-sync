@@ -15,7 +15,9 @@ export function runGap(liveBattles = 0, now = new Date()): number {
   const nextDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
   return Math.min(RUN_GAP_MS, nextDay.getTime() - now.getTime());
 }
-// A session start only catches up when nothing went well for about a day.
+// A session start only catches up when nothing went well for about a day, or when the last run was
+// stopped from outside. T3 Code stops everything that a session left behind, so there a run at the
+// session's end is often stopped again. A run at the start has the whole session to finish.
 const CATCH_UP_AFTER_MS = 20 * HOUR_MS;
 // The longest pause we ever save is a day. A longer one comes from a clock that was wrong.
 const LONGEST_WAIT_MS = 25 * HOUR_MS;
@@ -49,7 +51,7 @@ export function isDue(state: AutoState, event: HookEvent, now: number): boolean 
   if (state.paused === "sign-in") return false;
   const wait = Date.parse(state.nextAt ?? "") - now;
   if (wait > 0 && wait < LONGEST_WAIT_MS) return false;
-  if (event === "end") return true;
+  if (event === "end" || state.lastRun?.result === "unfinished") return true;
   const sinceGood = now - Date.parse(state.lastGoodAt ?? "");
   return !(sinceGood >= 0 && sinceGood < CATCH_UP_AFTER_MS);
 }
