@@ -27,6 +27,7 @@ const at = (hours, from = Date.now()) => new Date(from + hours * HOUR).toISOStri
 
 test("a background upload starts only when it is due", () => {
   const due = (event, state) => isDue(state, event, NOW);
+  const stopped = (ranAt, nextAt) => ({ lastGoodAt: at(-13, NOW), lastRun: { at: at(ranAt, NOW), result: "unfinished" }, nextAt: at(nextAt, NOW) });
   assert.deepEqual({
     "never ran": [due("end", {}), due("start", {})],
     "ran 5 hours ago": [due("end", { nextAt: at(1, NOW), lastGoodAt: at(-5, NOW) }), due("start", { nextAt: at(1, NOW), lastGoodAt: at(-5, NOW) })],
@@ -34,6 +35,10 @@ test("a background upload starts only when it is due", () => {
     "ran 21 hours ago": [due("end", { nextAt: at(-15, NOW), lastGoodAt: at(-21, NOW) }), due("start", { nextAt: at(-15, NOW), lastGoodAt: at(-21, NOW) })],
     "needs a sign-in": [due("end", { nextAt: at(-9, NOW), paused: "sign-in" }), due("start", { paused: "sign-in" })],
     "the clock was a year ahead": [due("end", { nextAt: at(9_000, NOW), lastGoodAt: at(8_994, NOW) }), due("start", { nextAt: at(9_000, NOW), lastGoodAt: at(8_994, NOW) })],
+    "stopped, before its pause is over": [due("end", stopped(-0.2, 0.05)), due("start", stopped(-0.2, 0.05))],
+    "stopped an hour ago": [due("end", stopped(-1, -0.75)), due("start", stopped(-1, -0.75))],
+    "stopped 7 hours ago": [due("end", stopped(-7, -6.75)), due("start", stopped(-7, -6.75))],
+    "stopped with a clock a year ahead": [due("end", stopped(9_000, 9_000.25)), due("start", stopped(9_000, 9_000.25))],
   }, {
     "never ran": [true, true],
     "ran 5 hours ago": [false, false],
@@ -41,6 +46,10 @@ test("a background upload starts only when it is due", () => {
     "ran 21 hours ago": [true, true],
     "needs a sign-in": [false, false],
     "the clock was a year ahead": [true, true],
+    "stopped, before its pause is over": [false, false],
+    "stopped an hour ago": [false, true],
+    "stopped 7 hours ago": [true, true],
+    "stopped with a clock a year ahead": [true, true],
   });
 });
 
@@ -215,26 +224,41 @@ test("no internet is tried again after an hour, and nothing new does not hide a 
   assert.ok(Math.abs(Date.parse(offline.nextAt) - Date.now() - HOUR) < 60_000);
 });
 
-test("a run that was stopped from outside is tried again after an hour, also when a session starts", async (t) => {
+test("after a run that was stopped, the next session start uploads, and the session end does not try", { timeout: 30_000 }, async (t) => {
   let asked;
-  const firstQuestion = new Promise((resolve) => { asked = resolve; });
-  // Silent the first time, then an answer as from a new account.
   let isSilent = true;
-  const computer = await linkedComputer(t, { coverage: () => { asked(); return isSilent ? new Promise(() => {}) : undefined; } });
-  const run = spawn(process.execPath, [join(dirname(computer.files.state), "app", "dist", "auto", "run.js")], { stdio: "ignore" });
-  await firstQuestion;
-  run.kill("SIGKILL");
-  await once(run, "exit");
-  const { lastRun, nextAt } = await computer.readState();
-  assert.equal(lastRun.result, "unfinished");
-  assert.ok(Math.abs(Date.parse(nextAt) - Date.now() - HOUR) < 60_000);
-
-  // An hour later. The last good upload is not old, so without the stopped run this start would do nothing.
-  await utimes(computer.files.lock, new Date(at(-1)), new Date(at(-1)));
-  await writeFile(computer.files.state, JSON.stringify({ ...await computer.readState(), lastGoodAt: at(-7), nextAt: at(-0.01) }));
+  const computer = await linkedComputer(t, { coverage: () => { asked?.(); return isSilent ? new Promise(() => {}) : undefined; } });
+  const stopRunAt = async (event) => {
+    const firstQuestion = new Promise((resolve) => { asked = resolve; });
+    const run = spawn(process.execPath, [join(dirname(computer.files.state), "app", "dist", "auto", "run.js"), event], { stdio: "ignore" });
+    await firstQuestion;
+    run.kill("SIGKILL");
+    await once(run, "exit");
+    const { lastRun, nextAt } = await computer.readState();
+    assert.equal(lastRun.result, "unfinished");
+    return Math.round((Date.parse(nextAt) - Date.now()) / 60_000);
+  };
+  // The last good upload is not old, so without the stopped run a session start would do nothing.
+  const passTime = async (lastRun) => {
+    await writeFile(computer.files.lock, "");
+    await utimes(computer.files.lock, new Date(at(-1)), new Date(at(-1)));
+    await writeFile(computer.files.state, JSON.stringify({ answer: "yes", claudeDir: computer.claude, lastGoodAt: at(-7), lastRun, nextAt: at(-0.01) }));
+  };
+  assert.equal(await stopRunAt("start"), 60);
+  await passTime();
+  assert.equal(await stopRunAt("end"), 15);
+  await passTime({ at: at(-1), result: "unfinished" });
   isSilent = false;
+  const { length } = computer.requests;
+  await endSession(computer);
+  await wait(500);
+  assert.equal(computer.requests.length, length);
   await endSession(computer, dirname(process.execPath), "SessionStart");
   assert.equal((await finished(computer)).lastRun.result, "uploaded");
+  // Without a stopped run, the session end is the one that uploads.
+  await passTime();
+  await endSession(computer);
+  await finished(computer);
 });
 
 // The silent request itself ends after 30 seconds. The run must not wait for it.
@@ -246,7 +270,7 @@ test("a run that takes longer than 10 minutes says so and frees its lock", { tim
     timers.setTimeout = (ms, ...rest) => wait(ms === 600_000 ? 500 : ms, ...rest);
     syncBuiltinESMExports();`;
   const run = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(shorter)}`,
-    join(dirname(computer.files.state), "app", "dist", "auto", "run.js")], { stdio: "ignore" });
+    join(dirname(computer.files.state), "app", "dist", "auto", "run.js"), "end"], { stdio: "ignore" });
   await once(run, "exit");
   const { lastRun, nextAt } = await computer.readState();
   assert.deepEqual([lastRun.result, lastRun.detail, await exists(computer.files.lock)], ["failed", "it took longer than 10 minutes", false]);

@@ -25,7 +25,7 @@ const state = readState(folder);
 const node = Number(process.versions.node.split(".")[0]) >= MIN_NODE_MAJOR ? process.execPath : state.node;
 
 if (node && isDue(state, event as HookEvent, Date.now()) && !isLocked(join(folder, "auto.lock"))) {
-  spawn(node, [join(autoFolder, "run.js")], {
+  spawn(node, [join(autoFolder, "run.js"), event], {
     // The session's folder would stay in use on Windows while the upload runs.
     cwd: folder,
     detached: true,

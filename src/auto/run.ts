@@ -12,7 +12,9 @@ import { getMachineId } from "../auth/machine.js";
 import { runSync } from "../commands/sync.js";
 import { REQUEST_WRITE_DELAY_MS } from "../parse/read-logs.js";
 import { installedVersion } from "./app-copy.js";
-import { isDue, RUN_GAP_MS, RUN_LIMIT_MS, runGap, takeLock, type AutoState, type RunResult } from "./schedule.js";
+import {
+  isDue, retryGap, RUN_GAP_MS, RUN_LIMIT_MS, runGap, takeLock, type AutoState, type HookEvent, type RunResult,
+} from "./schedule.js";
 import { lockFile, readAutoState, writeAutoState } from "./state.js";
 
 const HOUR_MS = 60 * 60_000;
@@ -62,12 +64,12 @@ async function save(changes: (state: AutoState) => Partial<AutoState>): Promise<
 
 async function run(): Promise<void> {
   // Sessions that end together can start several runs. The first one has moved nextAt.
-  if (!isDue(await readAutoState(), "end", Date.now())) return;
+  const event = process.argv[2] as HookEvent;
+  if (!isDue(await readAutoState(), event, Date.now())) return;
   const at = new Date().toISOString();
   const nextAt = (waitMs: number) => new Date(Date.now() + waitMs).toISOString();
-  // Saved before the work, so a run that crashes is not repeated at every session end. It stays when
-  // something stops the run from outside, and then the next try an hour later may well work.
-  await save(() => ({ lastRun: { at, result: "unfinished" }, nextAt: nextAt(HOUR_MS) }));
+  // Saved before the work, because a run that crashes or is stopped cannot save anything later.
+  await save(() => ({ lastRun: { at, result: "unfinished" }, nextAt: nextAt(retryGap(event)) }));
   const { result, waitMs, detail, planAllowed } = await Promise.race([upload(), tooLong()]).catch(outcomeOfError);
   await save((state) => ({
     lastRun: { at, result, detail },

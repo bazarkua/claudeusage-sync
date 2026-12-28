@@ -15,9 +15,7 @@ export function runGap(liveBattles = 0, now = new Date()): number {
   const nextDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
   return Math.min(RUN_GAP_MS, nextDay.getTime() - now.getTime());
 }
-// A session start only catches up when nothing went well for about a day, or when the last run was
-// stopped from outside. T3 Code stops everything that a session left behind, so there a run at the
-// session's end is often stopped again. A run at the start has the whole session to finish.
+// A session start only catches up when nothing went well for about a day, or when the last run was stopped.
 const CATCH_UP_AFTER_MS = 20 * HOUR_MS;
 // The longest pause we ever save is a day. A longer one comes from a clock that was wrong.
 const LONGEST_WAIT_MS = 25 * HOUR_MS;
@@ -26,6 +24,12 @@ export const RUN_LIMIT_MS = 10 * 60_000;
 const LOCK_LIMIT_MS = 15 * 60_000;
 
 export type HookEvent = "start" | "end";
+// The pause after a run that did not finish. T3 Code stops everything that a session left behind, often
+// also a run at its end. The next session start tries again as soon as the lock of the stopped run is
+// old, because it has the whole session to finish. A session end waits the usual 6 hours. When the run
+// at the start does not finish either, it may crash each time, and that should not come at every start.
+export const retryGap = (event: HookEvent): number => event === "end" ? LOCK_LIMIT_MS : HOUR_MS;
+
 export type RunResult =
   | "uploaded" | "nothing-new" | "sign-in" | "plan" | "offline" | "busy" | "failed" | "unfinished";
 
@@ -51,9 +55,15 @@ export function isDue(state: AutoState, event: HookEvent, now: number): boolean 
   if (state.paused === "sign-in") return false;
   const wait = Date.parse(state.nextAt ?? "") - now;
   if (wait > 0 && wait < LONGEST_WAIT_MS) return false;
-  if (event === "end" || state.lastRun?.result === "unfinished") return true;
-  const sinceGood = now - Date.parse(state.lastGoodAt ?? "");
-  return !(sinceGood >= 0 && sinceGood < CATCH_UP_AFTER_MS);
+  const wasStopped = state.lastRun?.result === "unfinished";
+  if (event === "end") return !(wasStopped && isWithin(RUN_GAP_MS, state.lastRun?.at, now));
+  return wasStopped || !isWithin(CATCH_UP_AFTER_MS, state.lastGoodAt, now);
+}
+
+// No for a missing time, and for one in the future, which comes from a clock that was wrong.
+function isWithin(ms: number, time: string | undefined, now: number): boolean {
+  const since = now - Date.parse(time ?? "");
+  return since >= 0 && since < ms;
 }
 
 export function isLocked(lockFile: string): boolean {
