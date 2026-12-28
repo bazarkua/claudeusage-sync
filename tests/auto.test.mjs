@@ -261,21 +261,39 @@ test("after a run that was stopped, the next session start uploads, and the sess
   await finished(computer);
 });
 
-// The silent request itself ends after 30 seconds. The run must not wait for it.
-test("a run that takes longer than 10 minutes says so and frees its lock", { timeout: 20_000 }, async (t) => {
-  const computer = await linkedComputer(t, { coverage: () => new Promise(() => {}) });
-  // Makes the 10 minutes of the run half a second.
-  const shorter = `import timers from "node:timers/promises"; import { syncBuiltinESMExports } from "node:module";
-    const wait = timers.setTimeout;
-    timers.setTimeout = (ms, ...rest) => wait(ms === 600_000 ? 500 : ms, ...rest);
-    syncBuiltinESMExports();`;
-  const run = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(shorter)}`,
-    join(dirname(computer.files.state), "app", "dist", "auto", "run.js"), "end"], { stdio: "ignore" });
-  await once(run, "exit");
-  const { lastRun, nextAt } = await computer.readState();
-  assert.deepEqual([lastRun.result, lastRun.detail, await exists(computer.files.lock)], ["failed", "it took longer than 10 minutes", false]);
-  assert.ok(Math.abs(Date.parse(nextAt) - Date.now() - 6 * HOUR) < 60_000);
-});
+// The silent request itself ends after 30 seconds. The run must not wait for it, nor for a disk that does
+// not answer. When all four file threads of Node wait for that disk, nothing can be saved either.
+for (const [name, blockedThreads, expected] of [
+  ["says so and frees its lock", 0, ["failed", "it took longer than 10 minutes", 360, false]],
+  ["ends when one file step never does", 1, ["failed", "it took longer than 10 minutes", 360, false]],
+  ["ends when the disk does not answer at all", 4, ["unfinished", undefined, 15, true]],
+]) {
+  const options = { skip: process.platform === "win32" && blockedThreads > 0, timeout: 20_000 };
+  test(`a run that takes longer than 10 minutes ${name}`, options, async (t) => {
+    const computer = await linkedComputer(t, { coverage: () => new Promise(() => {}) });
+    // Nobody writes to this pipe, so opening it never ends.
+    const pipe = join(computer.claude, "pipe");
+    if (blockedThreads) spawnSync("mkfifo", [pipe]);
+    // Makes the 10 minutes of the run one second, and the 11 minutes four. The threads get busy with the
+    // first request, because before it the run saves that it began.
+    const preload = `import { open } from "node:fs"; import { syncBuiltinESMExports } from "node:module"; import timers from "node:timers/promises";
+      const [ask, wait, later] = [fetch, timers.setTimeout, setTimeout];
+      timers.setTimeout = (ms, ...rest) => wait(ms === 600_000 ? 1_000 : ms, ...rest);
+      syncBuiltinESMExports();
+      globalThis.setTimeout = (run, ms, ...rest) => later(run, ms === 660_000 ? 4_000 : ms, ...rest);
+      globalThis.fetch = (...request) => {
+        for (let i = 0; i < ${blockedThreads}; i += 1) open(${JSON.stringify(pipe)}, () => {});
+        return ask(...request);
+      };`;
+    const run = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`,
+      join(dirname(computer.files.state), "app", "dist", "auto", "run.js"), "end"], { stdio: "ignore" });
+    t.after(() => run.kill("SIGKILL"));
+    await once(run, "exit");
+    const { lastRun, nextAt } = await computer.readState();
+    const minutes = Math.round((Date.parse(nextAt) - Date.now()) / 60_000);
+    assert.deepEqual([lastRun.result, lastRun.detail, minutes, await exists(computer.files.lock)], expected);
+  });
+}
 
 test("unlink during a background run is final", async (t) => {
   let answer;

@@ -80,6 +80,11 @@ async function run(): Promise<void> {
   }));
 }
 
+// Ends what tooLong() leaves open, a minute after it. On a disk that does not answer, such as a network
+// drive, not even the result can be saved. There process.exit() would wait forever for the open file
+// steps, and each run would leave one more stuck process.
+setTimeout(() => process.kill(process.pid, "SIGKILL"), RUN_LIMIT_MS + 60_000).unref();
+
 // Only down: a session that already runs with a lower priority may not raise it.
 if (getPriority() < constants.priority.PRIORITY_BELOW_NORMAL) setPriority(constants.priority.PRIORITY_BELOW_NORMAL);
 if (takeLock(lockFile())) {
@@ -89,5 +94,3 @@ if (takeLock(lockFile())) {
     await rm(lockFile(), { force: true });
   }
 }
-// After tooLong() the open request would keep this process alive.
-process.exit();
