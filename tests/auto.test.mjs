@@ -237,6 +237,22 @@ test("a run that was stopped from outside is tried again after an hour, also whe
   assert.equal((await finished(computer)).lastRun.result, "uploaded");
 });
 
+// The silent request itself ends after 30 seconds. The run must not wait for it.
+test("a run that takes longer than 10 minutes says so and frees its lock", { timeout: 20_000 }, async (t) => {
+  const computer = await linkedComputer(t, { coverage: () => new Promise(() => {}) });
+  // Makes the 10 minutes of the run half a second.
+  const shorter = `import timers from "node:timers/promises"; import { syncBuiltinESMExports } from "node:module";
+    const wait = timers.setTimeout;
+    timers.setTimeout = (ms, ...rest) => wait(ms === 600_000 ? 500 : ms, ...rest);
+    syncBuiltinESMExports();`;
+  const run = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(shorter)}`,
+    join(dirname(computer.files.state), "app", "dist", "auto", "run.js")], { stdio: "ignore" });
+  await once(run, "exit");
+  const { lastRun, nextAt } = await computer.readState();
+  assert.deepEqual([lastRun.result, lastRun.detail, await exists(computer.files.lock)], ["failed", "it took longer than 10 minutes", false]);
+  assert.ok(Math.abs(Date.parse(nextAt) - Date.now() - 6 * HOUR) < 60_000);
+});
+
 test("unlink during a background run is final", async (t) => {
   let answer;
   const asked = new Promise((resolve) => { answer = resolve; });

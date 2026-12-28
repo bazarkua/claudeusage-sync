@@ -35,6 +35,13 @@ async function upload(): Promise<Outcome> {
   return { result: uploaded ? "uploaded" : "nothing-new", waitMs: runGap(arena?.live.length), planAllowed: uploaded || plan?.allowed };
 }
 
+// Ends the wait for a server that takes every request and answers none. Each request has its own limit,
+// but several in a row can take longer than the lock is good for.
+async function tooLong(): Promise<never> {
+  await wait(RUN_LIMIT_MS, undefined, { ref: false });
+  throw new Error("it took longer than 10 minutes");
+}
+
 function outcomeOfError(error: unknown): Outcome {
   if (error instanceof NeedsReauth || error instanceof ConfigUnreadable) return { result: "sign-in", waitMs: 0 };
   if (error instanceof PlanRequired) return { result: "plan", waitMs: 24 * HOUR_MS };
@@ -61,7 +68,7 @@ async function run(): Promise<void> {
   // Saved before the work, so a run that crashes is not repeated at every session end. It stays when
   // something stops the run from outside, and then the next try an hour later may well work.
   await save(() => ({ lastRun: { at, result: "unfinished" }, nextAt: nextAt(HOUR_MS) }));
-  const { result, waitMs, detail, planAllowed } = await upload().catch(outcomeOfError);
+  const { result, waitMs, detail, planAllowed } = await Promise.race([upload(), tooLong()]).catch(outcomeOfError);
   await save((state) => ({
     lastRun: { at, result, detail },
     nextAt: nextAt(waitMs),
@@ -73,7 +80,6 @@ async function run(): Promise<void> {
 
 // Only down: a session that already runs with a lower priority may not raise it.
 if (getPriority() < constants.priority.PRIORITY_BELOW_NORMAL) setPriority(constants.priority.PRIORITY_BELOW_NORMAL);
-setTimeout(() => process.exit(1), RUN_LIMIT_MS).unref();
 if (takeLock(lockFile())) {
   try {
     await run();
@@ -81,3 +87,5 @@ if (takeLock(lockFile())) {
     await rm(lockFile(), { force: true });
   }
 }
+// After tooLong() the open request would keep this process alive.
+process.exit();
